@@ -261,3 +261,168 @@ fn fenetres_identiques_a_un_seul_bloc() {
         assert!((a.snr - b.snr).abs() < 1e-9 * a.snr.abs().max(1.0), "{} vs {}", a.snr, b.snr);
     }
 }
+
+/// Mode compatible turboSETI : sur le vrai fichier Voyager, mêmes candidats, mêmes dérives et SNR que
+/// turboSETI 2.3.2 (valeurs relevées dans sa sortie .dat avec -M 1 -s 25). Ignoré si le fichier est absent.
+#[test]
+fn mode_turboseti_donne_les_snr_de_turboseti_sur_voyager() {
+    let p = std::path::Path::new("data/voyager.fil");
+    if !p.exists() {
+        eprintln!("data/voyager.fil absent : test ignoré");
+        return;
+    }
+    let fb = Filterbank::open(p).unwrap();
+    let c = search(&fb, &Params { mode: seti::search::Mode::TurboSeti, ..Params::default() }).unwrap();
+    assert_eq!(c.len(), 3, "{c:?}");
+    // (canal, dérive Hz/s, SNR) de turboSETI
+    for (idx, derive, snr) in [(739_933usize, -0.397966f64, 30.612337f64), (747_929, -0.377557, 245.709641), (756_037, -0.397966, 31.220861)] {
+        let x = c.iter().find(|x| x.index.abs_diff(idx) <= 1).unwrap_or_else(|| panic!("canal {idx} absent : {c:?}"));
+        assert!((x.drift_hz_s - derive).abs() < 1e-4, "dérive {} vs {}", x.drift_hz_s, derive);
+        assert!((x.snr / snr - 1.0).abs() < 2e-3, "SNR {} vs {}", x.snr, snr);
+    }
+}
+
+/// Fichier .fil avec des valeurs entières (8 ou 16 bits) ou flottantes (32 bits) issues des mêmes nombres.
+fn ecrit_fil_valeurs(nom: &str, nbits: u32, nt: usize, nchans: usize, vals: &[u32]) -> PathBuf {
+    let mut b = Vec::new();
+    kw(&mut b, "HEADER_START");
+    kw(&mut b, "nbits"); b.extend(nbits.to_le_bytes());
+    kw(&mut b, "nchans"); b.extend((nchans as u32).to_le_bytes());
+    kw(&mut b, "nifs"); b.extend(1u32.to_le_bytes());
+    kw(&mut b, "fch1"); b.extend(FCH1.to_le_bytes());
+    kw(&mut b, "foff"); b.extend(FOFF.to_le_bytes());
+    kw(&mut b, "tsamp"); b.extend(TSAMP.to_le_bytes());
+    kw(&mut b, "tstart"); b.extend(57000.0f64.to_le_bytes());
+    kw(&mut b, "HEADER_END");
+    assert_eq!(vals.len(), nt * nchans);
+    for &v in vals {
+        match nbits {
+            8 => b.push(v as u8),
+            16 => b.extend((v as u16).to_le_bytes()),
+            _ => b.extend((v as f32).to_le_bytes()),
+        }
+    }
+    let dir = std::env::temp_dir().join("seti_tests");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(nom);
+    std::fs::write(&path, b).unwrap();
+    path
+}
+
+/// Les fichiers 8 et 16 bits donnent exactement les mêmes candidats que les mêmes valeurs en float32,
+/// et le signal injecté est retrouvé.
+#[test]
+fn entiers_8_et_16_bits_identiques_au_float32() {
+    let (nt, nchans) = (16usize, 1usize << 16);
+    for (nbits, base, amp) in [(8u32, 40.0f32, 60u32), (16, 4000.0, 6000)] {
+        let mut rng = Lcg(77);
+        let mut vals: Vec<u32> = (0..nt * nchans).map(|_| (base * (0.7 + 0.3 * rng.exp())) as u32).collect();
+        for t in 0..nt {
+            vals[t * nchans + 20_000 + t] += amp; // dérive de 1 canal par pas
+        }
+        let p = Params { snr_min: 12.0, max_drift_hz_s: 0.5, ..Params::default() };
+        let entiers = search(&Filterbank::open(ecrit_fil_valeurs(&format!("int{nbits}.fil"), nbits, nt, nchans, &vals)).unwrap(), &p).unwrap();
+        let flottants = search(&Filterbank::open(ecrit_fil_valeurs(&format!("flt{nbits}.fil"), 32, nt, nchans, &vals)).unwrap(), &p).unwrap();
+        assert!(entiers.iter().any(|x| x.index.abs_diff(20_000) <= 2), "nbits={nbits} : signal absent : {entiers:?}");
+        assert_eq!(entiers.len(), flottants.len(), "nbits={nbits}");
+        for (a, b) in entiers.iter().zip(&flottants) {
+            assert_eq!(a.index, b.index);
+            assert!((a.drift_hz_s - b.drift_hz_s).abs() < 1e-12);
+            assert!((a.snr - b.snr).abs() < 1e-9 * a.snr.abs().max(1.0));
+        }
+    }
+}
+
+/// Vrai extrait 8 bits d'un fichier FRB 121102 (122 Mo, non versionné) : mêmes candidats que les mêmes valeurs
+/// converties en float32 (data/frb8_float.fil). Ignoré si les fichiers sont absents.
+#[test]
+fn extrait_reel_8_bits_si_present() {
+    let (a, b) = (std::path::Path::new("data/frb8_extrait.fil"), std::path::Path::new("data/frb8_float.fil"));
+    if !a.exists() || !b.exists() {
+        eprintln!("extraits 8 bits absents : test ignoré");
+        return;
+    }
+    let p = Params { snr_min: 6.0, max_drift_hz_s: 300_000.0, ..Params::default() };
+    let x = search(&Filterbank::open(a).unwrap(), &p).unwrap();
+    let y = search(&Filterbank::open(b).unwrap(), &p).unwrap();
+    assert!(!x.is_empty());
+    assert_eq!(x.len(), y.len());
+    for (u, v) in x.iter().zip(&y) {
+        assert_eq!(u.index, v.index);
+        assert!((u.snr - v.snr).abs() < 1e-9 * u.snr.abs().max(1.0));
+    }
+}
+
+/// Fichier float32 à `nifs` polarisations : pour chaque pas de temps, les `nifs` spectres se suivent.
+/// `vals[t][pol]` = spectre de `nchans` valeurs.
+fn ecrit_fil_pol(nom: &str, nt: usize, nifs: usize, nchans: usize, vals: &[Vec<f32>]) -> PathBuf {
+    let mut b = Vec::new();
+    kw(&mut b, "HEADER_START");
+    kw(&mut b, "nbits"); b.extend(32u32.to_le_bytes());
+    kw(&mut b, "nchans"); b.extend((nchans as u32).to_le_bytes());
+    kw(&mut b, "nifs"); b.extend((nifs as u32).to_le_bytes());
+    kw(&mut b, "fch1"); b.extend(FCH1.to_le_bytes());
+    kw(&mut b, "foff"); b.extend(FOFF.to_le_bytes());
+    kw(&mut b, "tsamp"); b.extend(TSAMP.to_le_bytes());
+    kw(&mut b, "tstart"); b.extend(57000.0f64.to_le_bytes());
+    kw(&mut b, "HEADER_END");
+    assert_eq!(vals.len(), nt * nifs);
+    for v in vals {
+        for x in v {
+            b.extend(x.to_le_bytes());
+        }
+    }
+    let dir = std::env::temp_dir().join("seti_tests");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(nom);
+    std::fs::write(&path, b).unwrap();
+    path
+}
+
+fn bruit(nchans: usize, graine: u64) -> Vec<f32> {
+    let mut rng = Lcg(graine);
+    (0..nchans).map(|_| rng.exp()).collect()
+}
+
+/// Deux polarisations : le signal n'est que dans la seconde ; le choix de la polarisation doit le montrer.
+#[test]
+fn choix_de_la_polarisation() {
+    let (nt, nifs, nchans) = (16usize, 2usize, 1usize << 16);
+    let mut vals = Vec::new();
+    for t in 0..nt {
+        vals.push(bruit(nchans, 100 + t as u64)); // polarisation 0 : bruit seul
+        let mut v = bruit(nchans, 500 + t as u64); // polarisation 1 : bruit + signal
+        v[25_000 + t] += 30.0;
+        vals.push(v);
+    }
+    let path = ecrit_fil_pol("pol2.fil", nt, nifs, nchans, &vals);
+    let p = Params { snr_min: 25.0, max_drift_hz_s: 0.5, ..Params::default() };
+    let c0 = search(&Filterbank::open_pol(&path, 0).unwrap(), &p).unwrap();
+    let c1 = search(&Filterbank::open_pol(&path, 1).unwrap(), &p).unwrap();
+    assert!(c0.is_empty(), "polarisation 0 : {c0:?}");
+    assert!(c1.iter().any(|x| x.index.abs_diff(25_000) <= 2), "polarisation 1 : {c1:?}");
+    assert!(Filterbank::open_pol(&path, 2).is_err());
+}
+
+/// Nombre de pas de temps qui n'est pas une puissance de 2 : refusé, sauf troncature explicite aux 2^k premiers.
+#[test]
+fn troncature_du_nombre_de_pas_de_temps() {
+    let (nt, nchans) = (12usize, 1usize << 16);
+    let mut vals = Vec::new();
+    for t in 0..nt {
+        let mut v = bruit(nchans, 900 + t as u64);
+        if t < 8 {
+            v[30_000 + t] += 30.0; // signal présent dans les 8 premiers pas seulement
+        }
+        vals.push(v);
+    }
+    let path = ecrit_fil_pol("douze_tronque.fil", nt, 1, nchans, &vals);
+    let mut fb = Filterbank::open(&path).unwrap();
+    let p = Params { snr_min: 25.0, max_drift_hz_s: 0.5, ..Params::default() };
+    let e = search(&fb, &p).unwrap_err();
+    assert!(e.contains("--tronquer"), "{e}");
+    assert_eq!(fb.tronque_puissance_de_2(), 8);
+    assert_eq!(fb.ntimes(), 8);
+    let c = search(&fb, &p).unwrap();
+    assert!(c.iter().any(|x| x.index.abs_diff(30_000) <= 2), "{c:?}");
+}

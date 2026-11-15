@@ -16,23 +16,43 @@ use std::path::Path;
 enum Source {
     Fil(Mmap),
     #[cfg(feature = "hdf5")]
-    H5 { ds: rust_hdf5::H5Dataset, _fichier: rust_hdf5::H5File, ntimes: usize },
+    H5 { ds: rust_hdf5::H5Dataset, _fichier: rust_hdf5::H5File, ntimes: usize, octets: usize },
 }
 
 pub struct Filterbank {
     pub header: Header,
     source: Source,
+    /// Polarisation (indice `nifs`) analysée.
+    pol: usize,
+    /// Nombre maximal de pas de temps utilisés (troncature volontaire), s'il est défini.
+    nt_max: Option<usize>,
 }
 
 impl Filterbank {
     /// Ouvre un fichier selon son extension : `.h5`/`.hdf5` (HDF5), sinon `.fil` (SIGPROC).
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::open_pol(path, 0)
+    }
+
+    /// Comme `open`, en choisissant la polarisation analysée (indice dans `0..nifs`).
+    pub fn open_pol(path: impl AsRef<Path>, pol: usize) -> Result<Self, Box<dyn std::error::Error>> {
         let path = path.as_ref();
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        if ext == "h5" || ext == "hdf5" {
-            return Self::open_h5(path);
+        let mut fb = if ext == "h5" || ext == "hdf5" { Self::open_h5(path)? } else { Self::open_fil(path)? };
+        if pol >= fb.header.nifs as usize {
+            return Err(format!("polarisation {pol} demandée, le fichier n'en contient que {}", fb.header.nifs).into());
         }
-        Self::open_fil(path)
+        fb.pol = pol;
+        Ok(fb)
+    }
+
+    /// Ne garde que les `2^k` premiers pas de temps (plus grande puissance de 2 disponible) : l'arbre de Taylor
+    /// exige une puissance de 2. Renvoie le nombre de pas conservés. Les pas suivants sont ignorés.
+    pub fn tronque_puissance_de_2(&mut self) -> usize {
+        let nt = self.ntimes();
+        let garde = if nt.is_power_of_two() { nt } else { nt.next_power_of_two() / 2 };
+        self.nt_max = Some(garde);
+        garde
     }
 
     fn open_fil(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
@@ -40,10 +60,10 @@ impl Filterbank {
         // SAFETY : fichier en lecture seule ; on suppose qu'il n'est pas modifié pendant l'analyse.
         let mmap = unsafe { Mmap::map(&f)? };
         let header = Header::parse(&mmap)?;
-        if header.nbits != 32 {
-            return Err(format!("nbits = {} non géré (seul 32 est géré pour l'instant)", header.nbits).into());
+        if !matches!(header.nbits, 8 | 16 | 32) {
+            return Err(format!("nbits = {} non géré (8, 16 et 32 bits sont gérés)", header.nbits).into());
         }
-        let fb = Self { header, source: Source::Fil(mmap) };
+        let fb = Self { header, source: Source::Fil(mmap), pol: 0, nt_max: None };
         let (octets, par_echantillon) = match &fb.source {
             Source::Fil(m) => (m.len() - fb.header.data_offset, fb.bytes_per_sample()),
             #[cfg(feature = "hdf5")]
@@ -74,8 +94,9 @@ impl Filterbank {
             v.first().copied().ok_or_else(|| format!("attribut « {nom} » vide"))
         };
         let nbits = num("nbits")? as u32;
-        if nbits != 32 {
-            return Err(format!("nbits = {nbits} non géré (seul 32 est géré pour l'instant)").into());
+        let octets = ds.element_size();
+        if !matches!(nbits, 8 | 16 | 32) || octets * 8 != nbits as usize {
+            return Err(format!("nbits = {nbits} (éléments de {octets} octet(s)) non géré : 8, 16 et 32 bits sont gérés").into());
         }
         let header = Header {
             source_name: ds.attr("source_name").ok().and_then(|a| a.read_string().ok()),
@@ -94,7 +115,7 @@ impl Filterbank {
                 return Err(format!("attribut nchans ({nc}) différent de la forme du jeu de données ({})", forme[2]).into());
             }
         }
-        Ok(Self { header, source: Source::H5 { ds, _fichier: fichier, ntimes: forme[0] } })
+        Ok(Self { header, source: Source::H5 { ds, _fichier: fichier, ntimes: forme[0], octets }, pol: 0, nt_max: None })
     }
 
     #[cfg(not(feature = "hdf5"))]
@@ -103,17 +124,18 @@ impl Filterbank {
     }
 
     fn bytes_per_sample(&self) -> usize {
-        4 * self.header.nchans as usize * self.header.nifs as usize
+        (self.header.nbits as usize / 8) * self.header.nchans as usize * self.header.nifs as usize
     }
     pub fn nchans(&self) -> usize {
         self.header.nchans as usize
     }
     pub fn ntimes(&self) -> usize {
-        match &self.source {
+        let nt = match &self.source {
             Source::Fil(m) => (m.len() - self.header.data_offset) / self.bytes_per_sample(),
             #[cfg(feature = "hdf5")]
             Source::H5 { ntimes, .. } => *ntimes,
-        }
+        };
+        self.nt_max.map_or(nt, |m| m.min(nt))
     }
 
     /// `true` si plusieurs lectures peuvent se faire en parallèle depuis des fils différents.
@@ -138,15 +160,62 @@ impl Filterbank {
         assert!(start + out.len() <= n);
         match &self.source {
             Source::Fil(m) => {
-                let debut = self.header.data_offset + t * self.bytes_per_sample() + 4 * start;
-                let bytes = &m[debut..debut + 4 * out.len()];
-                for (o, c) in out.iter_mut().zip(bytes.chunks_exact(4)) {
-                    *o = f32::from_le_bytes(c.try_into().unwrap());
+                let o = self.header.nbits as usize / 8; // octets par valeur : 1, 2 ou 4
+                let debut = self.header.data_offset + t * self.bytes_per_sample() + o * (self.pol * n + start);
+                let bytes = &m[debut..debut + o * out.len()];
+                match o {
+                    1 => out.iter_mut().zip(bytes).for_each(|(o, &b)| *o = b as f32),
+                    2 => out.iter_mut().zip(bytes.chunks_exact(2)).for_each(|(o, c)| *o = u16::from_le_bytes([c[0], c[1]]) as f32),
+                    _ => out.iter_mut().zip(bytes.chunks_exact(4)).for_each(|(o, c)| *o = f32::from_le_bytes(c.try_into().unwrap())),
                 }
             }
             #[cfg(feature = "hdf5")]
-            Source::H5 { ds, .. } => {
-                ds.read_slice_into::<f32>(out, &[t, 0, start], &[1, 1, out.len()]).expect("lecture HDF5 impossible");
+            Source::H5 { ds, octets, .. } => {
+                let (st, ct) = ([t, self.pol, start], [1, 1, out.len()]);
+                match *octets {
+                    4 => ds.read_slice_into::<f32>(out, &st, &ct).expect("lecture HDF5 impossible"),
+                    2 => {
+                        let mut v = vec![0u16; out.len()];
+                        ds.read_slice_into::<u16>(&mut v, &st, &ct).expect("lecture HDF5 impossible");
+                        out.iter_mut().zip(v).for_each(|(o, x)| *o = x as f32);
+                    }
+                    _ => {
+                        let mut v = vec![0u8; out.len()];
+                        ds.read_slice_into::<u8>(&mut v, &st, &ct).expect("lecture HDF5 impossible");
+                        out.iter_mut().zip(v).for_each(|(o, x)| *o = x as f32);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Copie dans `out` (`nrows` lignes de `len` valeurs) les canaux `start .. start + len` des pas de temps
+    /// `t0 .. t0 + nrows`. Pour un fichier HDF5, un seul appel à la bibliothèque.
+    pub fn read_rows(&self, t0: usize, nrows: usize, start: usize, out: &mut [f32]) {
+        let len = out.len() / nrows;
+        assert_eq!(out.len(), nrows * len);
+        match &self.source {
+            #[cfg(feature = "hdf5")]
+            Source::H5 { ds, octets, .. } => {
+                let (st, ct) = ([t0, self.pol, start], [nrows, 1, len]);
+                match *octets {
+                    4 => ds.read_slice_into::<f32>(out, &st, &ct).expect("lecture HDF5 impossible"),
+                    2 => {
+                        let mut v = vec![0u16; out.len()];
+                        ds.read_slice_into::<u16>(&mut v, &st, &ct).expect("lecture HDF5 impossible");
+                        out.iter_mut().zip(v).for_each(|(o, x)| *o = x as f32);
+                    }
+                    _ => {
+                        let mut v = vec![0u8; out.len()];
+                        ds.read_slice_into::<u8>(&mut v, &st, &ct).expect("lecture HDF5 impossible");
+                        out.iter_mut().zip(v).for_each(|(o, x)| *o = x as f32);
+                    }
+                }
+            }
+            _ => {
+                for r in 0..nrows {
+                    self.read_range(t0 + r, start, &mut out[r * len..(r + 1) * len]);
+                }
             }
         }
     }

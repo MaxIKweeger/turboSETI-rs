@@ -12,13 +12,17 @@ un remplacement éprouvé de turboSETI (voir « Limites »).
 
 ```
 cargo build --release
-target/release/seti <fichier.fil> [fscrunch=1] [snr=25] [max_drift_hz_s=1.0] [sortie.dat]
+target/release/seti <fichier.fil> [fscrunch=1] [snr=25] [max_drift_hz_s=1.0] [sortie.dat] [options]
 ```
 
 - `fscrunch` : nombre de canaux adjacents sommés avant la recherche (1 = résolution complète).
 - `snr` : seuil de détection, en écarts-types robustes (médiane/MAD).
 - `max_drift_hz_s` : dérive maximale recherchée, dans les deux sens.
 - `--gpu` : calcul sur GPU NVIDIA (voir « GPU » ci-dessous).
+- `--compat-turboseti` : mode compatible turboSETI (voir « Comparaison avec turboSETI »).
+- `--pol=N` : polarisation analysée pour un fichier à plusieurs polarisations (0 par défaut).
+- `--tronquer` : si le nombre de pas de temps n'est pas une puissance de 2, ne garder que les `2^k` premiers
+  (avec un avertissement) au lieu de refuser le fichier.
 - Sortie par défaut : `<fichier>.dat`.
 
 Fichiers HDF5 (`.h5`, format Breakthrough Listen / blimpy : jeu de données `data` en
@@ -27,8 +31,9 @@ temps × polarisations × canaux, filtre bitshuffle + LZ4) : compiler avec `--fe
 `seti fichier.h5`. L'extension `.h5`/`.hdf5` choisit le lecteur. Sans cette option, un `.h5` est
 refusé avec un message clair.
 
-Le fichier doit être en `float32` (`nbits = 32`), avec un nombre de pas de temps qui est une
-puissance de 2. Les autres cas sont refusés avec un message d'erreur (pas gérés pour l'instant).
+Formats de valeurs : 32 bits (`float32`), 8 et 16 bits (entiers non signés, convertis en flottants), pour
+les `.fil` comme pour les `.h5`. Le nombre de pas de temps doit être une puissance de 2 (sinon : erreur,
+ou `--tronquer`). Une seule polarisation est analysée à la fois (`--pol`).
 
 ## Méthode
 
@@ -143,16 +148,34 @@ pu être testé sur de vraies données de cette taille ; `SETI_GPU_MORCEAU=<colo
 Les deux chemins ont un test automatique GPU = CPU (`gpu_identique_au_cpu` : 16 pas, fusionné ;
 `gpu_etage_identique_au_cpu` : 128 pas, étagé). Le chemin étagé n'a pas été chronométré sur de gros fichiers.
 
+## Comparaison avec turboSETI
+
+Par défaut, le SNR est calculé avec la médiane et le MAD d'un échantillon de tuiles (plus robuste, plus
+sensible). Avec `--compat-turboseti`, le programme reproduit les choix de turboSETI 2.3.2 :
+bruit = médiane et écart-type (valeurs entre les percentiles 5 et 95) du spectre sommé sur le temps, par canal
+grossier ; dérive nulle exclue ; pic DC remplacé par la moyenne des deux canaux voisins ; élagage par canal
+grossier, une détection n'étant écartée que si un voisin de la fenêtre a un SNR strictement supérieur ; départage
+des égalités comme lui. Résultats (même `.h5`/`.fil`, `-M 1 -s 25`) : Voyager 3/3 et faux fichier 2/2
+candidats identiques (fréquence, dérive, SNR à 0,1 %) ; fichier GBT de 4 Gio : 31 candidats sur 32 identiques,
+le dernier ne diffère que d'un pas de dérive sur une égalité exacte de SNR au pic DC. Le mode par défaut utilise
+le même élagage (détection écartée si un voisin plus fort existe) : sur le fichier de 4 Gio il garde 45
+candidats, tous inclus dans les 64 de l'ancien élagage glouton.
+
 ## Écarts avec turboSETI et limites
 
-- Les valeurs de **SNR** ne sont pas comparables (estimation du bruit différente).
+- En mode par défaut, les valeurs de **SNR** ne sont pas comparables à celles de turboSETI (estimation du bruit
+  différente) ; elles le sont avec `--compat-turboseti`. Sous bruit seul, un seuil trop bas (≈ 15) donne des
+  faux positifs (queue de la loi du bruit) : rester vers 25 ou plus.
 - RA, DEC, SEFD et numéro de canal grossier ne sont pas lus : écrits `N/A` / 0 dans le `.dat`.
-- Seuls `float32` et un nombre de pas de temps en puissance de 2 sont gérés ; une seule polarisation
-  (la première).
+- Nombre de pas de temps en puissance de 2 (ou `--tronquer`, qui ignore les pas en trop) ; une seule
+  polarisation à la fois ; les entiers 8/16 bits sont lus comme non signés. Les produits 8 bits du GBT ont
+  souvent des canaux très larges (ex. 366 kHz pour les fichiers FRB 121102) : ils ne conviennent pas à une
+  recherche de signaux étroits. Validation 8 bits : un extrait réel de 116 Mio (8192 pas × 14 848 canaux) donne les
+  mêmes candidats que les mêmes valeurs en float32, en `.fil` et en `.h5`.
 - HDF5 : validé sur 4 fichiers (le `.h5` d'origine Breakthrough Listen de Voyager et 3 fichiers
   convertis par blimpy) avec résultats identiques au `.fil` ; chaque ligne temporelle est lue puis
   décompressée, le fichier n'est pas utilisé « en place ». Non testé : autres filtres, fichiers
-  multi-polarisations, fichiers HDF5 corrompus.
+  HDF5 corrompus, fichiers HDF5 à plusieurs polarisations.
 - Gros volumes : testé jusqu'à 504 Mio (un seul vrai fichier de cette taille, 2 pas de temps) et
   256 Mio synthétiques. Aucun test sur des fichiers Breakthrough Listen de plusieurs Gio ni sur des
   fichiers à beaucoup de pas de temps ET beaucoup de canaux.

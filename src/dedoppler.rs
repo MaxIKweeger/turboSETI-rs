@@ -21,6 +21,17 @@ use rayon::prelude::*;
 /// Taille (en canaux fins) d'un canal grossier pour les produits GBT/GUPPI : 2^20.
 pub const COARSE: usize = 1 << 20;
 
+/// Traitement du pic central (DC) de chaque canal grossier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dc {
+    /// Aucun traitement.
+    Aucun,
+    /// Remplacé par la médiane des 64 canaux voisins (défaut).
+    Mediane,
+    /// Remplacé par la moyenne des deux canaux voisins (comme turboSETI).
+    Voisins,
+}
+
 pub struct Matrix {
     pub nt: usize,
     pub n: usize,
@@ -36,14 +47,14 @@ impl Matrix {
     /// Charge tout le fichier en regroupant `fscrunch` canaux adjacents (somme).
     /// Si `fix_dc`, le canal central (pic DC de la FFT) est remplacé par la médiane de ses voisins.
     pub fn load(fb: &Filterbank, fscrunch: usize, fix_dc: bool) -> Matrix {
-        Self::load_range(fb, fscrunch, fix_dc, 0, fb.nchans() / fscrunch, false)
+        Self::load_range(fb, fscrunch, if fix_dc { Dc::Mediane } else { Dc::Aucun }, 0, fb.nchans() / fscrunch, false)
     }
 
     /// Charge une fenêtre de `ncols` colonnes regroupées à partir de `col0` dans le domaine de recherche.
     /// Si `reverse`, le domaine est celui de l'axe des canaux inversé (dérives de sens opposé) :
     /// la colonne j du domaine est la colonne `n_total - 1 - j` du fichier, et la fenêtre est renvoyée
     /// déjà inversée. Les pics DC (au centre de chaque canal grossier) sont corrigés avant l'inversion.
-    pub fn load_range(fb: &Filterbank, fscrunch: usize, fix_dc: bool, col0: usize, ncols: usize, reverse: bool) -> Matrix {
+    pub fn load_range(fb: &Filterbank, fscrunch: usize, dc_mode: Dc, col0: usize, ncols: usize, reverse: bool) -> Matrix {
         let nt = fb.ntimes();
         let nch = fb.nchans();
         let n_total = nch / fscrunch;
@@ -52,15 +63,29 @@ impl Matrix {
         let o0 = if reverse { n_total - col0 - ncols } else { col0 };
         let (f0, nf) = (o0 * fscrunch, ncols * fscrunch); // canaux fins lus
         let mut data = vec![0f32; nt * ncols];
-        let traite = |t: usize, out: &mut [f32]| {
-            let mut row = vec![0f32; nf];
-            fb.read_range(t, f0, &mut row);
-            if fix_dc {
+        // `row` : canaux fins déjà lus de la ligne `t` ; `out` : la ligne de la matrice (canaux regroupés)
+        let finit = |t: usize, row: &mut [f32], out: &mut [f32]| {
+            if dc_mode != Dc::Aucun {
                 // Un pic DC au centre de chaque canal grossier (2^20 canaux fins pour les produits
                 // GBT/GUPPI ; un seul pic au milieu si la taille n'est pas un multiple).
                 let coarse = if nch % COARSE == 0 { COARSE } else { nch };
                 for dc in (coarse / 2..nch).step_by(coarse) {
                     if dc < f0 || dc >= f0 + nf {
+                        continue;
+                    }
+                    if dc_mode == Dc::Voisins {
+                        // moyenne des deux canaux voisins (turboSETI), lus dans le fichier si hors fenêtre
+                        let lire = |c: usize| -> f32 {
+                            if c >= f0 && c < f0 + nf {
+                                row[c - f0]
+                            } else {
+                                let mut v = [0f32; 1];
+                                fb.read_range(t, c, &mut v);
+                                v[0]
+                            }
+                        };
+                        let (g, d) = (lire(dc - 1), lire((dc + 1).min(nch - 1)));
+                        row[dc - f0] = (g + d) / 2.0;
                         continue;
                     }
                     // médiane des voisins lue dans le fichier (et non dans la fenêtre) : le résultat ne
@@ -86,11 +111,25 @@ impl Matrix {
             }
         };
         if fb.lectures_paralleles() {
-            data.par_chunks_mut(ncols).enumerate().for_each(|(t, out)| traite(t, out));
+            data.par_chunks_mut(ncols).enumerate().for_each(|(t, out)| {
+                let mut row = vec![0f32; nf];
+                fb.read_range(t, f0, &mut row);
+                finit(t, &mut row, out);
+            });
         } else {
-            // HDF5 : lectures l'une après l'autre (la bibliothèque parallélise la décompression)
-            for (t, out) in data.chunks_mut(ncols).enumerate() {
-                traite(t, out);
+            // HDF5 : lectures par groupes de lignes, l'un après l'autre (la bibliothèque parallélise elle-même la
+            // décompression ; un appel par groupe évite le coût fixe d'un appel par ligne quand il y a beaucoup de lignes)
+            let g = ((64usize << 20) / nf).clamp(1, nt);
+            let mut tampon = vec![0f32; g * nf];
+            let mut t0 = 0;
+            while t0 < nt {
+                let k = g.min(nt - t0);
+                fb.read_rows(t0, k, f0, &mut tampon[..k * nf]);
+                for r in 0..k {
+                    let t = t0 + r;
+                    finit(t, &mut tampon[r * nf..(r + 1) * nf], &mut data[t * ncols..(t + 1) * ncols]);
+                }
+                t0 += k;
             }
         }
         Matrix { nt, n: ncols, data }
@@ -318,6 +357,22 @@ pub fn search_block(m: &Matrix, b: usize, snr_min: f64, fenetre: usize, tuile: u
 /// Comme `search_block` mais renvoie tous les candidats au-dessus du seuil (un par canal, dans l'ordre
 /// des canaux) sans élagage : permet de traiter un fichier par fenêtres puis d'élaguer globalement.
 pub fn search_block_brut(m: &Matrix, b: usize, snr_min: f64, tuile: usize, segment: usize) -> Vec<Hit> {
+    search_block_brut_bruit(m, b, snr_min, tuile, segment, None, 0)
+}
+
+/// Comme `search_block_brut`, avec éventuellement le bruit imposé : `ext[s]` = (médiane, écart-type) du
+/// segment `s` de la fenêtre (même formule de SNR pour tous les segments : (valeur - médiane) / écart-type).
+/// `jmin` : première dérive du bloc prise en compte (1 pour exclure la dérive nulle, comme turboSETI).
+/// Sans `ext`, le bruit est estimé sur un échantillon de tuiles (médiane / MAD).
+pub fn search_block_brut_bruit(
+    m: &Matrix,
+    b: usize,
+    snr_min: f64,
+    tuile: usize,
+    segment: usize,
+    ext: Option<&[(f32, f64)]>,
+    jmin: usize,
+) -> Vec<Hit> {
     let (nt, n) = (m.nt, m.n);
     assert!(nt.is_power_of_two());
     let valid_n = n.saturating_sub(nt);
@@ -331,13 +386,6 @@ pub fn search_block_brut(m: &Matrix, b: usize, snr_min: f64, tuile: usize, segme
     let seg_tuiles = (segment / tuile).max(1);
     let nseg = ntuiles.div_ceil(seg_tuiles);
     let seg_de = |ti: usize| ti / seg_tuiles;
-    let mut echantillon: Vec<usize> = Vec::new();
-    for s in 0..nseg {
-        let (a, z) = (s * seg_tuiles, ((s + 1) * seg_tuiles).min(ntuiles));
-        let pas = ((z - a) / 32).max(1);
-        echantillon.extend((a..z).step_by(pas));
-    }
-
     let calcule = |ti: usize, cur: &mut Vec<f32>, next: &mut Vec<f32>| {
         remplit_tuile(m, b, ti * tuile, w, cur);
         arbre_local(cur, next, nt, w);
@@ -346,20 +394,30 @@ pub fn search_block_brut(m: &Matrix, b: usize, snr_min: f64, tuile: usize, segme
 
     let profil = std::env::var_os("SETI_PROFIL").is_some();
     let t_ph1 = std::time::Instant::now();
-    // phase 1 : bruit par dérive
-    let parts: Vec<(usize, Vec<Vec<f32>>)> = echantillon
-        .par_iter()
-        .map_init(nouveaux, |(cur, next), &ti| {
-            calcule(ti, cur, next);
-            let largeur = tuile.min(valid_n - ti * tuile);
-            (seg_de(ti), (0..nt).map(|j| cur[j * w..j * w + largeur].to_vec()).collect())
-        })
-        .collect();
-    let stats: Vec<(f32, f64)> = (0..nseg)
-        .into_par_iter()
-        .map(|s| bruit_commun(parts.iter().filter(|(sg, _)| *sg == s).flat_map(|(_, p)| p.iter().map(|l| l.as_slice()))))
-        .collect();
-    drop(parts);
+    let stats: Vec<(f32, f64)> = if let Some(e) = ext {
+        assert!(e.len() >= nseg, "bruit imposé : {} segments fournis, {} nécessaires", e.len(), nseg);
+        e[..nseg].to_vec()
+    } else {
+        let mut echantillon: Vec<usize> = Vec::new();
+        for s in 0..nseg {
+            let (a, z) = (s * seg_tuiles, ((s + 1) * seg_tuiles).min(ntuiles));
+            let pas = ((z - a) / 32).max(1);
+            echantillon.extend((a..z).step_by(pas));
+        }
+        // phase 1 : bruit par dérive
+        let parts: Vec<(usize, Vec<Vec<f32>>)> = echantillon
+            .par_iter()
+            .map_init(nouveaux, |(cur, next), &ti| {
+                calcule(ti, cur, next);
+                let largeur = tuile.min(valid_n - ti * tuile);
+                (seg_de(ti), (0..nt).map(|j| cur[j * w..j * w + largeur].to_vec()).collect())
+            })
+            .collect();
+        (0..nseg)
+            .into_par_iter()
+            .map(|s| bruit_commun(parts.iter().filter(|(sg, _)| *sg == s).flat_map(|(_, p)| p.iter().map(|l| l.as_slice()))))
+            .collect()
+    };
     let seuils: Vec<f32> = stats.iter().map(|&(med, mad)| (med as f64 + snr_min * mad) as f32).collect();
 
     if profil { eprintln!("  [profil] phase 1 (bruit) : {:?}", t_ph1.elapsed()); }
@@ -375,7 +433,7 @@ pub fn search_block_brut(m: &Matrix, b: usize, snr_min: f64, tuile: usize, segme
             // Cela borne le nombre de candidats à un par canal, même sur des données pleines de RFI.
             let mut meilleur = vec![f32::NEG_INFINITY; largeur];
             let mut derive = vec![0u16; largeur];
-            for j in 0..nt {
+            for j in jmin..nt {
                 let ligne = &cur[j * w..j * w + largeur];
                 for ((m, d), &v) in meilleur.iter_mut().zip(derive.iter_mut()).zip(ligne) {
                     if v > *m {
@@ -398,6 +456,34 @@ pub fn search_block_brut(m: &Matrix, b: usize, snr_min: f64, tuile: usize, segme
         .collect();
     if profil { eprintln!("  [profil] phase 2 (tuiles + seuil) : {:?}, {} candidats avant élagage", t_ph2.elapsed(), cands.len()); }
     cands
+}
+
+/// Statistiques de bruit de turboSETI (`comp_stats`) : médiane, puis écart-type (population) des valeurs
+/// comprises entre les percentiles 5 et 95 (interpolation linéaire des percentiles, comme numpy).
+pub fn stats_turboseti(vals: &mut [f32]) -> (f32, f64) {
+    if vals.is_empty() {
+        return (0.0, 1.0);
+    }
+    vals.sort_unstable_by(|a, b| a.total_cmp(b));
+    let pct = |p: f64| -> f64 {
+        let pos = (vals.len() - 1) as f64 * p / 100.0;
+        let (i, f) = (pos.floor() as usize, pos - pos.floor());
+        let (a, b) = (vals[i] as f64, vals[(i + 1).min(vals.len() - 1)] as f64);
+        a + (b - a) * f
+    };
+    let (bas, med, haut) = (pct(5.0), pct(50.0), pct(95.0));
+    let (mut n, mut somme, mut somme2) = (0f64, 0f64, 0f64);
+    for &v in vals.iter() {
+        let v = v as f64;
+        if v >= bas && v <= haut {
+            n += 1.0;
+            somme += v;
+            somme2 += v * v;
+        }
+    }
+    let moy = somme / n.max(1.0);
+    let var = (somme2 / n.max(1.0) - moy * moy).max(0.0);
+    (med as f32, var.sqrt().max(f64::MIN_POSITIVE))
 }
 
 #[cfg(test)]
@@ -517,6 +603,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn statistiques_turboseti_sur_0_a_100() {
+        // numpy : percentile([5,50,95]) de 0..=100 = 5, 50, 95 ; écart-type de 5..=95 = sqrt((91^2 - 1) / 12)
+        let mut v: Vec<f32> = (0..=100).map(|x| x as f32).collect();
+        let (med, sd) = stats_turboseti(&mut v);
+        assert!((med - 50.0).abs() < 1e-6);
+        assert!((sd - ((91.0f64 * 91.0 - 1.0) / 12.0).sqrt()).abs() < 1e-6, "{sd}");
+        // l'ordre des valeurs ne compte pas, et les valeurs aberrantes (hors 5-95 %) sont ignorées
+        let mut w: Vec<f32> = (0..=100).rev().map(|x| x as f32).collect();
+        w.push(1e9);
+        let (med2, sd2) = stats_turboseti(&mut w);
+        assert!(med2 > 49.0 && med2 < 52.0 && sd2 < 30.0, "{med2} {sd2}");
+    }
+
+    #[test]
+    fn bruit_impose_donne_le_meme_resultat_que_le_bruit_estime_quand_il_est_identique() {
+        let (nt, n) = (16, 5000);
+        let m = injecte(nt, n, 1234, 9, 4.0, false);
+        let estime = search_block_brut(&m, 0, 8.0, 256, usize::MAX);
+        // on récupère les mêmes (médiane, MAD) via la fonction commune sur toutes les sommes valides
+        let sums = taylor(&m);
+        let valid = n - nt;
+        let (med, mad) = bruit_commun((0..nt).map(|j| &sums[j * n..j * n + valid]));
+        let impose = search_block_brut_bruit(&m, 0, 8.0, 256, usize::MAX, Some(&[(med, mad)]), 0);
+        assert!(!estime.is_empty());
+        assert_eq!(estime.len(), impose.len());
     }
 
     #[test]

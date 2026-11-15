@@ -22,7 +22,7 @@
 //! Les noyaux compilés (PTX) sont mis en cache dans le dossier temporaire pour accélérer le démarrage.
 //! Au plus `CAP_HITS` candidats par bloc de dérive (sinon erreur : bruit mal estimé ou RFI massif).
 
-use crate::dedoppler::{bruit_commun_pas, elague, pas_echantillon, Hit, Matrix, TUILE};
+use crate::dedoppler::{bruit_commun_pas, pas_echantillon, Dc, Hit, Matrix, TUILE};
 use crate::filterbank::Filterbank;
 use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 use cudarc::nvrtc::{compile_ptx_with_opts, CompileOptions, Ptx};
@@ -75,12 +75,12 @@ extern "C" __global__ void gather(const float* sums, float* out, int nt, u64 nlo
     out[offs[k] + (u64)j * cnt[k] + i] = (c < widths[k]) ? sums[(u64)j * nloc + (starts[k] - c0) + c] : 0.f;
 }
 extern "C" __global__ void best(const float* sums, int nt, u64 nloc, u64 c0, u64 nvalid, u64 seg_cols,
-                                const float* seuils, unsigned* cnt, u64 cap, unsigned* hits) {
+                                const float* seuils, unsigned* cnt, u64 cap, unsigned* hits, int jmin) {
     u64 fl = (u64)blockIdx.x * blockDim.x + threadIdx.x;
     if (fl >= nvalid) return;
     float m = -3.402823466e38f;
-    int jb = 0;
-    for (int j = 0; j < nt; j++) {
+    int jb = jmin;
+    for (int j = jmin; j < nt; j++) {
         float v = sums[(u64)j * nloc + fl];
         if (v > m) { m = v; jb = j; }
     }
@@ -149,7 +149,7 @@ extern "C" __global__ void fused_sample(const float* m, int nt, u64 n, int b, in
 extern "C" __global__ void fused_hits(const float* m, int nt, u64 n, int b, int rev, int T,
                                       u64 stride, u64 lo, u64 src_hi, u64 c0, u64 f_end,
                                       u64 seg_cols, const float* seuils,
-                                      unsigned* cnt, u64 cap, unsigned* hits) {
+                                      unsigned* cnt, u64 cap, unsigned* hits, int jmin) {
     extern __shared__ float sh[];
     u64 f0 = c0 + (u64)blockIdx.x * T;
     if (f0 >= f_end) return;
@@ -159,8 +159,8 @@ extern "C" __global__ void fused_hits(const float* m, int nt, u64 n, int b, int 
         u64 f = f0 + cc;
         if (f >= f_end) continue;
         float best = -3.402823466e38f;
-        int jb = 0;
-        for (int j = 0; j < nt; j++) {
+        int jb = jmin;
+        for (int j = jmin; j < nt; j++) {
             float v = R[j * W + cc];
             if (v > best) { best = v; jb = j; }
         }
@@ -186,6 +186,7 @@ pub struct Gpu<'a> {
     fused_hits: CudaFunction,
     fb: &'a Filterbank,
     fscrunch: usize,
+    dc: Dc,
     /// Matrice d'entrée (entière en mode résident, morceau courant sinon).
     m: CudaSlice<f32>,
     resident: bool,
@@ -241,7 +242,7 @@ impl<'a> Gpu<'a> {
     ///
     /// La matrice n'est jamais entièrement en mémoire du CPU : elle est lue par fenêtres de colonnes
     /// directement depuis le fichier et envoyée sur le GPU (mode résident) ou à la demande (par morceaux).
-    pub fn new(fb: &'a Filterbank, fscrunch: usize, blocs: usize, morceau_force: Option<usize>) -> Result<Gpu<'a>, String> {
+    pub fn new(fb: &'a Filterbank, fscrunch: usize, dc: Dc, blocs: usize, morceau_force: Option<usize>) -> Result<Gpu<'a>, String> {
         let (nt, n) = (fb.ntimes(), fb.nchans() / fscrunch);
         let ctx = CudaContext::new(0).map_err(e)?;
         let stream = ctx.default_stream();
@@ -287,7 +288,7 @@ impl<'a> Gpu<'a> {
             while c0 < n {
                 let len = pas.min(n - c0);
                 let t_w = std::time::Instant::now();
-                let w = Matrix::load_range(fb, fscrunch, true, c0, len, false);
+                let w = Matrix::load_range(fb, fscrunch, dc, c0, len, false);
                 if std::env::var_os("SETI_PROFIL").is_some() {
                     eprintln!("  [gpu] fenêtre {c0}..{} lue en {:?}", c0 + len, t_w.elapsed());
                 }
@@ -310,6 +311,7 @@ impl<'a> Gpu<'a> {
             fused_hits: f("fused_hits")?,
             fb,
             fscrunch,
+            dc,
             m,
             resident,
             morceau,
@@ -334,7 +336,7 @@ impl<'a> Gpu<'a> {
         let src_hi = (c1 + nt + b * (nt - 1)).min(n); // colonnes sources utiles : c0 .. src_hi
         let (lo, hi) = if inverse { (n - src_hi, n - c0) } else { (c0, src_hi) };
         let w = hi - lo;
-        let fenetre = Matrix::load_range(self.fb, self.fscrunch, true, lo, w, false);
+        let fenetre = Matrix::load_range(self.fb, self.fscrunch, self.dc, lo, w, false);
         self.m = self.stream.clone_htod(&fenetre.data).map_err(e)?;
         Ok((w as u64, lo as u64, src_hi as u64))
     }
@@ -374,6 +376,8 @@ impl<'a> Gpu<'a> {
         fenetre: usize,
         tuile: usize,
         segment: usize,
+        bruit_ext: Option<&[(f32, f64)]>,
+        exclure_zero: bool,
     ) -> Result<Vec<Hit>, String> {
         let (nt, n) = (self.nt, self.n);
         if tuile != TUILE {
@@ -390,104 +394,111 @@ impl<'a> Gpu<'a> {
         let profil = std::env::var_os("SETI_PROFIL").is_some();
         let t0 = std::time::Instant::now();
         let (nti, ni, bi, rev) = (nt as i32, n as u64, b as i32, inverse as i32);
+        let jmin: i32 = if exclure_zero && b == 0 { 1 } else { 0 };
 
         // morceaux de colonnes de sortie
         let pas_morceau = if self.resident { valid_n } else { self.morceau };
         let morceaux: Vec<(usize, usize)> =
             (0..valid_n).step_by(pas_morceau).map(|c0| (c0, (c0 + pas_morceau).min(valid_n))).collect();
 
-        // tuiles d'échantillon (mêmes que la version CPU) et leur sous-échantillonnage
-        let mut echantillon: Vec<usize> = Vec::new();
-        for sg in 0..nseg {
-            let (d, z) = (sg * seg_tuiles, ((sg + 1) * seg_tuiles).min(ntuiles));
-            let pas = ((z - d) / 32).max(1);
-            echantillon.extend((d..z).step_by(pas));
-        }
-        let largeur = |ti: usize| tuile.min(valid_n - ti * tuile);
-        let mut total_seg = vec![0usize; nseg];
-        for &ti in &echantillon {
-            total_seg[ti / seg_tuiles] += largeur(ti) * nt;
-        }
-        let k = echantillon.len();
-        let starts: Vec<u64> = echantillon.iter().map(|&ti| (ti * tuile) as u64).collect();
-        let widths: Vec<u64> = echantillon.iter().map(|&ti| largeur(ti) as u64).collect();
-        let pas: Vec<u64> = echantillon.iter().map(|&ti| pas_echantillon(total_seg[ti / seg_tuiles]) as u64).collect();
-        let cnt: Vec<u64> = (0..k).map(|i| widths[i].div_ceil(pas[i])).collect();
-        let mut offs = vec![0u64; k];
-        let mut tot = 0u64;
-        for i in 0..k {
-            offs[i] = tot;
-            tot += nt as u64 * cnt[i];
-        }
-        let d_starts = s.clone_htod(&starts).map_err(e)?;
-        let d_widths = s.clone_htod(&widths).map_err(e)?;
-        let d_pas = s.clone_htod(&pas).map_err(e)?;
-        let d_cnt = s.clone_htod(&cnt).map_err(e)?;
-        let d_offs = s.clone_htod(&offs).map_err(e)?;
-        let mut d_ech = s.alloc_zeros::<f32>(tot as usize).map_err(e)?;
+        let stats: Vec<(f32, f64)> = if let Some(e) = bruit_ext {
+            assert!(e.len() >= nseg, "bruit imposé : {} segments fournis, {nseg} nécessaires", e.len());
+            e[..nseg].to_vec()
+        } else {
+            // tuiles d'échantillon (mêmes que la version CPU) et leur sous-échantillonnage
+            let mut echantillon: Vec<usize> = Vec::new();
+            for sg in 0..nseg {
+                let (d, z) = (sg * seg_tuiles, ((sg + 1) * seg_tuiles).min(ntuiles));
+                let pas = ((z - d) / 32).max(1);
+                echantillon.extend((d..z).step_by(pas));
+            }
+            let largeur = |ti: usize| tuile.min(valid_n - ti * tuile);
+            let mut total_seg = vec![0usize; nseg];
+            for &ti in &echantillon {
+                total_seg[ti / seg_tuiles] += largeur(ti) * nt;
+            }
+            let k = echantillon.len();
+            let starts: Vec<u64> = echantillon.iter().map(|&ti| (ti * tuile) as u64).collect();
+            let widths: Vec<u64> = echantillon.iter().map(|&ti| largeur(ti) as u64).collect();
+            let pas: Vec<u64> = echantillon.iter().map(|&ti| pas_echantillon(total_seg[ti / seg_tuiles]) as u64).collect();
+            let cnt: Vec<u64> = (0..k).map(|i| widths[i].div_ceil(pas[i])).collect();
+            let mut offs = vec![0u64; k];
+            let mut tot = 0u64;
+            for i in 0..k {
+                offs[i] = tot;
+                tot += nt as u64 * cnt[i];
+            }
+            let d_starts = s.clone_htod(&starts).map_err(e)?;
+            let d_widths = s.clone_htod(&widths).map_err(e)?;
+            let d_pas = s.clone_htod(&pas).map_err(e)?;
+            let d_cnt = s.clone_htod(&cnt).map_err(e)?;
+            let d_offs = s.clone_htod(&offs).map_err(e)?;
+            let mut d_ech = s.alloc_zeros::<f32>(tot as usize).map_err(e)?;
 
-        // ---- phase 1 : échantillon de bruit, morceau par morceau ----
-        for &(c0, c1) in &morceaux {
-            // tuiles d'échantillon dont le début est dans [c0, c1)
-            let ka = starts.partition_point(|&st| (st as usize) < c0);
-            let kb = starts.partition_point(|&st| (st as usize) < c1);
-            if ka == kb {
-                continue;
+            // ---- phase 1 : échantillon de bruit, morceau par morceau ----
+            for &(c0, c1) in &morceaux {
+                // tuiles d'échantillon dont le début est dans [c0, c1)
+                let ka = starts.partition_point(|&st| (st as usize) < c0);
+                let kb = starts.partition_point(|&st| (st as usize) < c1);
+                if ka == kb {
+                    continue;
+                }
+                let ent = self.charge(c0, c1, b, inverse)?;
+                let (stride, lo, src_hi) = ent;
+                if self.t_fusion > 0 {
+                    let t_f = self.t_fusion;
+                    let (ti32, k0) = (t_f as i32, ka as i32);
+                    let cfg = LaunchConfig {
+                        grid_dim: (tuile.div_ceil(t_f) as u32, (kb - ka) as u32, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: (8 * nt * (t_f + nt)) as u32,
+                    };
+                    let mut l = s.launch_builder(&self.fused_sample);
+                    l.arg(&self.m).arg(&nti).arg(&ni).arg(&bi).arg(&rev).arg(&ti32);
+                    l.arg(&stride).arg(&lo).arg(&src_hi).arg(&k0);
+                    l.arg(&d_starts).arg(&d_pas).arg(&d_cnt).arg(&d_offs).arg(&d_widths).arg(&mut d_ech);
+                    unsafe { l.launch(cfg) }.map_err(e)?;
+                } else {
+                    let nloc = if self.resident { n } else { c1 - c0 + nt };
+                    self.arbre_etage(c0, nloc, b, inverse, ent)?;
+                    let maxcnt = *cnt[ka..kb].iter().max().unwrap() as usize;
+                    let cfg = LaunchConfig {
+                        grid_dim: (maxcnt.div_ceil(256) as u32, (kb - ka) as u32, nt as u32),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let (nlocu, c0u, k0) = (nloc as u64, c0 as u64, ka as i32);
+                    let da = self.a.as_ref().unwrap();
+                    let mut l = s.launch_builder(&self.gather);
+                    l.arg(da).arg(&mut d_ech).arg(&nti).arg(&nlocu).arg(&c0u).arg(&k0);
+                    l.arg(&d_starts).arg(&d_pas).arg(&d_cnt).arg(&d_offs).arg(&d_widths);
+                    unsafe { l.launch(cfg) }.map_err(e)?;
+                }
             }
-            let ent = self.charge(c0, c1, b, inverse)?;
-            let (stride, lo, src_hi) = ent;
-            if self.t_fusion > 0 {
-                let t_f = self.t_fusion;
-                let (ti32, k0) = (t_f as i32, ka as i32);
-                let cfg = LaunchConfig {
-                    grid_dim: (tuile.div_ceil(t_f) as u32, (kb - ka) as u32, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: (8 * nt * (t_f + nt)) as u32,
-                };
-                let mut l = s.launch_builder(&self.fused_sample);
-                l.arg(&self.m).arg(&nti).arg(&ni).arg(&bi).arg(&rev).arg(&ti32);
-                l.arg(&stride).arg(&lo).arg(&src_hi).arg(&k0);
-                l.arg(&d_starts).arg(&d_pas).arg(&d_cnt).arg(&d_offs).arg(&d_widths).arg(&mut d_ech);
-                unsafe { l.launch(cfg) }.map_err(e)?;
-            } else {
-                let nloc = if self.resident { n } else { c1 - c0 + nt };
-                self.arbre_etage(c0, nloc, b, inverse, ent)?;
-                let maxcnt = *cnt[ka..kb].iter().max().unwrap() as usize;
-                let cfg = LaunchConfig {
-                    grid_dim: (maxcnt.div_ceil(256) as u32, (kb - ka) as u32, nt as u32),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
-                };
-                let (nlocu, c0u, k0) = (nloc as u64, c0 as u64, ka as i32);
-                let da = self.a.as_ref().unwrap();
-                let mut l = s.launch_builder(&self.gather);
-                l.arg(da).arg(&mut d_ech).arg(&nti).arg(&nlocu).arg(&c0u).arg(&k0);
-                l.arg(&d_starts).arg(&d_pas).arg(&d_cnt).arg(&d_offs).arg(&d_widths);
-                unsafe { l.launch(cfg) }.map_err(e)?;
+            let ech: Vec<f32> = s.clone_dtoh(&d_ech).map_err(e)?;
+            if profil {
+                eprintln!("  [gpu] phase 1 (arbre + échantillon) : {:?}, {} valeurs rapatriées", t0.elapsed(), ech.len());
             }
-        }
-        let ech: Vec<f32> = s.clone_dtoh(&d_ech).map_err(e)?;
-        if profil {
-            eprintln!("  [gpu] phase 1 (arbre + échantillon) : {:?}, {} valeurs rapatriées", t0.elapsed(), ech.len());
-        }
-        let t1 = std::time::Instant::now();
-        let stats: Vec<(f32, f64)> = (0..nseg)
-            .into_par_iter()
-            .map(|sg| {
-                let lignes = (0..k).filter(|&i| echantillon[i] / seg_tuiles == sg).flat_map(|i| {
-                    let (o, c) = (offs[i] as usize, cnt[i] as usize);
-                    let ech = &ech;
-                    (0..nt).map(move |j| &ech[o + j * c..o + (j + 1) * c])
-                });
-                // lignes déjà sous-échantillonnées par le GPU au même pas que le CPU : pas de second pas
-                bruit_commun_pas(lignes, 1)
-            })
-            .collect();
+            let t1 = std::time::Instant::now();
+            let st: Vec<(f32, f64)> = (0..nseg)
+                .into_par_iter()
+                .map(|sg| {
+                    let lignes = (0..k).filter(|&i| echantillon[i] / seg_tuiles == sg).flat_map(|i| {
+                        let (o, c) = (offs[i] as usize, cnt[i] as usize);
+                        let ech = &ech;
+                        (0..nt).map(move |j| &ech[o + j * c..o + (j + 1) * c])
+                    });
+                    // lignes déjà sous-échantillonnées par le GPU au même pas que le CPU : pas de second pas
+                    bruit_commun_pas(lignes, 1)
+                })
+                .collect();
+            if profil {
+                eprintln!("  [gpu] bruit (CPU) : {:?}", t1.elapsed());
+            }
+            st
+        };
         let seuils: Vec<f32> = stats.iter().map(|&(med, mad)| (med as f64 + snr_min * mad) as f32).collect();
         let d_seuils = s.clone_htod(&seuils).map_err(e)?;
-        if profil {
-            eprintln!("  [gpu] bruit (CPU) : {:?}", t1.elapsed());
-        }
         let t2 = std::time::Instant::now();
 
         // ---- phase 2 : seuillage, morceau par morceau ----
@@ -508,7 +519,7 @@ impl<'a> Gpu<'a> {
                 let mut l = s.launch_builder(&self.fused_hits);
                 l.arg(&self.m).arg(&nti).arg(&ni).arg(&bi).arg(&rev).arg(&ti32);
                 l.arg(&stride).arg(&lo).arg(&src_hi).arg(&c0u).arg(&fend);
-                l.arg(&sc).arg(&d_seuils).arg(&mut self.cnt).arg(&cap).arg(&mut self.hits);
+                l.arg(&sc).arg(&d_seuils).arg(&mut self.cnt).arg(&cap).arg(&mut self.hits).arg(&jmin);
                 unsafe { l.launch(cfg) }.map_err(e)?;
             } else {
                 let nloc = if self.resident { n } else { c1 - c0 + nt };
@@ -520,7 +531,7 @@ impl<'a> Gpu<'a> {
                 let da = self.a.as_ref().unwrap();
                 let mut l = s.launch_builder(&self.best);
                 l.arg(da).arg(&nti).arg(&nlocu).arg(&c0u).arg(&nvalid).arg(&sc).arg(&d_seuils);
-                l.arg(&mut self.cnt).arg(&cap).arg(&mut self.hits);
+                l.arg(&mut self.cnt).arg(&cap).arg(&mut self.hits).arg(&jmin);
                 unsafe { l.launch(grille(c1 - c0, 1, 1)) }.map_err(e)?;
             }
         }
@@ -547,6 +558,7 @@ impl<'a> Gpu<'a> {
         }
         // ordre déterministe (les ajouts atomiques arrivent dans le désordre) : par canal, comme la version CPU
         cands.sort_by_key(|h| h.channel);
-        Ok(elague(cands, fenetre))
+        let _ = fenetre; // l'élagage est fait globalement par l'appelant
+        Ok(cands)
     }
 }

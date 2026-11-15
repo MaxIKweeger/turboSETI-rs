@@ -1,14 +1,17 @@
 use seti::dat::{formate, EnTete};
 use seti::filterbank::Filterbank;
-use seti::search::{resume, search, Params};
+use seti::search::{resume, search, Mode, Params};
 use std::time::Instant;
 
-const USAGE: &str = "usage : seti <fichier.fil> [fscrunch=1] [snr=25] [max_drift_hz_s=1.0] [sortie.dat] [--gpu]";
+const USAGE: &str = "usage : seti <fichier.fil> [fscrunch=1] [snr=25] [max_drift_hz_s=1.0] [sortie.dat] [--gpu] [--compat-turboseti] [--pol=N] [--tronquer]";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut a: Vec<String> = std::env::args().collect();
     let gpu = a.iter().any(|x| x == "--gpu");
-    a.retain(|x| x != "--gpu");
+    let mode = if a.iter().any(|x| x == "--compat-turboseti") { Mode::TurboSeti } else { Mode::Robuste };
+    let tronquer = a.iter().any(|x| x == "--tronquer");
+    let pol: usize = a.iter().find_map(|x| x.strip_prefix("--pol=")).map(|v| v.parse()).transpose()?.unwrap_or(0);
+    a.retain(|x| x != "--gpu" && x != "--compat-turboseti" && x != "--tronquer" && !x.starts_with("--pol="));
     let path = a.get(1).ok_or(USAGE)?;
     let d = Params::default();
     let p = Params {
@@ -17,11 +20,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_drift_hz_s: a.get(4).map(|s| s.parse()).transpose()?.unwrap_or(d.max_drift_hz_s),
         gpu,
         gpu_morceau: None,
+        mode,
         chunk_segments: std::env::var("SETI_CANAUX_GROSSIERS").ok().and_then(|v| v.parse().ok()),
     };
     let sortie = a.get(5).cloned().unwrap_or_else(|| format!("{}.dat", path.trim_end_matches(".fil")));
 
-    let fb = Filterbank::open(path)?;
+    let mut fb = Filterbank::open_pol(path, pol)?;
+    if tronquer && !fb.ntimes().is_power_of_two() {
+        let avant = fb.ntimes();
+        let garde = fb.tronque_puissance_de_2();
+        eprintln!("ATTENTION : {avant} pas de temps, seuls les {garde} premiers sont analysés (l'arbre exige une puissance de 2).");
+    }
     let r = resume(&fb, &p);
     println!(
         "{} canaux x {} pas de temps, fscrunch {} -> {:.3} Hz/canal",
