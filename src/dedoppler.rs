@@ -33,31 +33,50 @@ fn median_in_place(v: &mut [f32]) -> f32 {
 }
 
 impl Matrix {
-    /// Charge le fichier en regroupant `fscrunch` canaux adjacents (somme).
+    /// Charge tout le fichier en regroupant `fscrunch` canaux adjacents (somme).
     /// Si `fix_dc`, le canal central (pic DC de la FFT) est remplacé par la médiane de ses voisins.
     pub fn load(fb: &Filterbank, fscrunch: usize, fix_dc: bool) -> Matrix {
+        Self::load_range(fb, fscrunch, fix_dc, 0, fb.nchans() / fscrunch, false)
+    }
+
+    /// Charge une fenêtre de `ncols` colonnes regroupées à partir de `col0` dans le domaine de recherche.
+    /// Si `reverse`, le domaine est celui de l'axe des canaux inversé (dérives de sens opposé) :
+    /// la colonne j du domaine est la colonne `n_total - 1 - j` du fichier, et la fenêtre est renvoyée
+    /// déjà inversée. Les pics DC (au centre de chaque canal grossier) sont corrigés avant l'inversion.
+    pub fn load_range(fb: &Filterbank, fscrunch: usize, fix_dc: bool, col0: usize, ncols: usize, reverse: bool) -> Matrix {
         let nt = fb.ntimes();
         let nch = fb.nchans();
-        let n = nch / fscrunch;
-        let mut data = vec![0f32; nt * n];
-        data.par_chunks_mut(n).enumerate().for_each(|(t, out)| {
-            let mut row = vec![0f32; nch];
-            fb.read_row(t, &mut row);
+        let n_total = nch / fscrunch;
+        assert!(col0 + ncols <= n_total);
+        // fenêtre dans les colonnes d'origine (regroupées) du fichier
+        let o0 = if reverse { n_total - col0 - ncols } else { col0 };
+        let (f0, nf) = (o0 * fscrunch, ncols * fscrunch); // canaux fins lus
+        let mut data = vec![0f32; nt * ncols];
+        data.par_chunks_mut(ncols).enumerate().for_each(|(t, out)| {
+            let mut row = vec![0f32; nf];
+            fb.read_range(t, f0, &mut row);
             if fix_dc {
-                // Un pic DC au centre de chaque canal grossier de l'instrument (2^20 canaux fins
-                // pour les produits GBT/GUPPI ; un seul pic au milieu si la taille n'est pas un multiple).
+                // Un pic DC au centre de chaque canal grossier (2^20 canaux fins pour les produits
+                // GBT/GUPPI ; un seul pic au milieu si la taille n'est pas un multiple).
                 let coarse = if nch % COARSE == 0 { COARSE } else { nch };
                 for dc in (coarse / 2..nch).step_by(coarse) {
-                    let lo = dc.saturating_sub(32);
-                    let mut nb: Vec<f32> = (lo..(dc + 32).min(nch)).filter(|&i| i != dc).map(|i| row[i]).collect();
-                    row[dc] = median_in_place(&mut nb);
+                    if dc < f0 || dc >= f0 + nf {
+                        continue;
+                    }
+                    let l = dc - f0;
+                    let lo = l.saturating_sub(32);
+                    let mut nb: Vec<f32> = (lo..(l + 32).min(nf)).filter(|&i| i != l).map(|i| row[i]).collect();
+                    row[l] = median_in_place(&mut nb);
                 }
             }
             for (o, g) in out.iter_mut().zip(row.chunks_exact(fscrunch)) {
                 *o = g.iter().sum();
             }
+            if reverse {
+                out.reverse();
+            }
         });
-        Matrix { nt, n, data }
+        Matrix { nt, n: ncols, data }
     }
 
     /// Matrice « cisaillée » : la ligne t est décalée de `b*t` canaux vers les basses
@@ -271,6 +290,17 @@ fn remplit_tuile(m: &Matrix, b: usize, f0: usize, w: usize, tuile: &mut [f32]) {
 /// passe sur ~32 tuiles régulièrement réparties (toutes si la matrice est petite).
 /// Renvoie les candidats déjà élagués ; `drift` = j dans le bloc (ajouter b*(nt-1) pour le total).
 pub fn search_block(m: &Matrix, b: usize, snr_min: f64, fenetre: usize, tuile: usize, segment: usize) -> Vec<Hit> {
+    let cands = search_block_brut(m, b, snr_min, tuile, segment);
+    let profil = std::env::var_os("SETI_PROFIL").is_some();
+    let t_el = std::time::Instant::now();
+    let r = elague(cands, fenetre);
+    if profil { eprintln!("  [profil] élagage : {:?} -> {} gardés", t_el.elapsed(), r.len()); }
+    r
+}
+
+/// Comme `search_block` mais renvoie tous les candidats au-dessus du seuil (un par canal, dans l'ordre
+/// des canaux) sans élagage : permet de traiter un fichier par fenêtres puis d'élaguer globalement.
+pub fn search_block_brut(m: &Matrix, b: usize, snr_min: f64, tuile: usize, segment: usize) -> Vec<Hit> {
     let (nt, n) = (m.nt, m.n);
     assert!(nt.is_power_of_two());
     let valid_n = n.saturating_sub(nt);
@@ -350,10 +380,7 @@ pub fn search_block(m: &Matrix, b: usize, snr_min: f64, fenetre: usize, tuile: u
         .flatten()
         .collect();
     if profil { eprintln!("  [profil] phase 2 (tuiles + seuil) : {:?}, {} candidats avant élagage", t_ph2.elapsed(), cands.len()); }
-    let t_el = std::time::Instant::now();
-    let r = elague(cands, fenetre);
-    if profil { eprintln!("  [profil] élagage : {:?} -> {} gardés", t_el.elapsed(), r.len()); }
-    r
+    cands
 }
 
 #[cfg(test)]

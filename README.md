@@ -71,6 +71,30 @@ bandes latérales à ±22,66 kHz, −0,398 Hz/s) sont **identiques à ceux de tu
 canal et dérive. Sur le fichier synthétique, les 2 signaux injectés sont retrouvés aux bons canaux,
 avec les mêmes dérives que turboSETI.
 
+## Mémoire et gros fichiers
+
+Sur le CPU, un fichier dont le nombre de canaux est un multiple de 2^20 (structure en canaux grossiers
+GBT/GUPPI) est traité par fenêtres de 4 canaux grossiers (+ recouvrement pour le cisaillement et
+l'arbre), puis les candidats bruts sont regroupés et élagués globalement : **résultats identiques** à un
+traitement en une seule fois (test `fenetres_identiques_a_un_seul_bloc`, avec des signaux qui traversent
+les frontières, et comparaison sur le fichier de 4 Gio). `SETI_CANAUX_GROSSIERS=<n>` change la taille des
+fenêtres. Sans cette structure (nombre de canaux non multiple de 2^20), le fichier est traité en une
+fois : la mémoire est alors proportionnelle à la taille du fichier. Le GPU charge toujours la matrice
+entière sur le CPU avant l'envoi (~2 copies de la matrice).
+
+Mesures sur un vrai fichier GBT de 4 Gio (67 M canaux × 16 pas ; Windows, 64 Go de RAM) :
+
+| | temps | mémoire privée (pic) | working set (pic) |
+|---|---|---|---|
+| seti CPU | 7,7 s | 0,5 Gio | 4,5 Gio (dont ~4 Gio de pages du fichier mappé en mémoire) |
+| seti GPU | 3,1 s | 8,5 Gio | 11,6 Gio |
+| turboSETI 2.3.2 CPU (64 canaux grossiers, sur le `.h5` converti) | 73 s | 3,0 Gio | 1,7 Gio |
+| turboSETI GPU (CuPy) | 61 s | non remesuré | 1,8 Gio |
+
+(Le « working set » inclut les pages du fichier mappé en mémoire, récupérables par le système ; la
+« mémoire privée » est la mémoire réellement allouée par le processus.)
+Une mesure antérieure à 12,3 Gio pour le CPU venait de la version qui chargeait toute la matrice.
+
 ## GPU (optionnel)
 
 ```

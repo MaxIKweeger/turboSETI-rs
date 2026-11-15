@@ -118,19 +118,24 @@ impl Filterbank {
 
     /// Copie le spectre (1re polarisation) du pas de temps `t` dans `out`.
     pub fn read_row(&self, t: usize, out: &mut [f32]) {
+        self.read_range(t, 0, out);
+    }
+
+    /// Copie dans `out` les canaux `start .. start + out.len()` (1re polarisation) du pas de temps `t`.
+    pub fn read_range(&self, t: usize, start: usize, out: &mut [f32]) {
         let n = self.nchans();
-        assert_eq!(out.len(), n);
+        assert!(start + out.len() <= n);
         match &self.source {
             Source::Fil(m) => {
-                let start = self.header.data_offset + t * self.bytes_per_sample();
-                let bytes = &m[start..start + 4 * n];
+                let debut = self.header.data_offset + t * self.bytes_per_sample() + 4 * start;
+                let bytes = &m[debut..debut + 4 * out.len()];
                 for (o, c) in out.iter_mut().zip(bytes.chunks_exact(4)) {
                     *o = f32::from_le_bytes(c.try_into().unwrap());
                 }
             }
             #[cfg(feature = "hdf5")]
             Source::H5 { ds, .. } => {
-                ds.read_slice_into::<f32>(out, &[t, 0, 0], &[1, 1, n]).expect("lecture HDF5 impossible");
+                ds.read_slice_into::<f32>(out, &[t, 0, start], &[1, 1, out.len()]).expect("lecture HDF5 impossible");
             }
         }
     }

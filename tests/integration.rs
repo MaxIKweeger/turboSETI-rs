@@ -231,3 +231,33 @@ fn gpu_par_morceaux_identique_au_cpu() {
         }
     }
 }
+
+/// Traitement par fenêtres de canaux grossiers (mémoire bornée) : mêmes résultats qu'en un seul bloc,
+/// y compris pour des signaux qui traversent la frontière entre deux fenêtres (dérive vers le haut et
+/// vers le bas), et pour le sens inversé. 3 canaux grossiers de 2^20 canaux.
+#[test]
+fn fenetres_identiques_a_un_seul_bloc() {
+    let c = 1usize << 20;
+    let path = fabrique(
+        "fenetres.fil",
+        16,
+        3 * c,
+        &[
+            (c - 20, 2.4, 12.0),       // franchit la frontière 0|1 en dérivant vers le haut
+            (2 * c - 15, -1.8, 12.0),  // franchit la frontière 1|2 vers le bas
+            (c + 500_000, 0.5, 14.0),  // au milieu d'une fenêtre
+            (3 * c - 60, 1.0, 12.0),   // près de la fin du fichier
+        ],
+    );
+    let fb = Filterbank::open(&path).unwrap();
+    let base = Params { snr_min: 15.0, max_drift_hz_s: 1.0, ..Params::default() };
+    let un_bloc = search(&fb, &Params { chunk_segments: Some(3), ..base.clone() }).unwrap();
+    let fenetres = search(&fb, &Params { chunk_segments: Some(1), ..base }).unwrap();
+    assert!(un_bloc.len() >= 3, "{un_bloc:?}");
+    assert_eq!(un_bloc.len(), fenetres.len());
+    for (a, b) in un_bloc.iter().zip(&fenetres) {
+        assert_eq!(a.index, b.index);
+        assert!((a.drift_hz_s - b.drift_hz_s).abs() < 1e-12);
+        assert!((a.snr - b.snr).abs() < 1e-9 * a.snr.abs().max(1.0), "{} vs {}", a.snr, b.snr);
+    }
+}

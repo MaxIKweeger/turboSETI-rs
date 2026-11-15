@@ -17,6 +17,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_drift_hz_s: a.get(4).map(|s| s.parse()).transpose()?.unwrap_or(d.max_drift_hz_s),
         gpu,
         gpu_morceau: None,
+        chunk_segments: std::env::var("SETI_CANAUX_GROSSIERS").ok().and_then(|v| v.parse().ok()),
     };
     let sortie = a.get(5).cloned().unwrap_or_else(|| format!("{}.dat", path.trim_end_matches(".fil")));
 
