@@ -116,6 +116,17 @@ impl Filterbank {
         }
     }
 
+    /// `true` si plusieurs lectures peuvent se faire en parallèle depuis des fils différents.
+    /// Les fichiers HDF5 sont lus l'un après l'autre : la bibliothèque parallélise elle-même la
+    /// décompression, et des lectures imbriquées dans une région parallèle risquent de s'interbloquer.
+    pub fn lectures_paralleles(&self) -> bool {
+        match &self.source {
+            Source::Fil(_) => true,
+            #[cfg(feature = "hdf5")]
+            Source::H5 { .. } => false,
+        }
+    }
+
     /// Copie le spectre (1re polarisation) du pas de temps `t` dans `out`.
     pub fn read_row(&self, t: usize, out: &mut [f32]) {
         self.read_range(t, 0, out);

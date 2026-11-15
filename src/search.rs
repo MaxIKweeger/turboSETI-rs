@@ -92,14 +92,13 @@ pub fn search(fb: &Filterbank, p: &Params) -> Result<Vec<Candidat>, String> {
     let mut cands: Vec<Candidat> = Vec::new();
 
     if p.gpu {
-        // GPU : la matrice complète est chargée une fois (le GPU gère lui-même ses morceaux)
+        // GPU : la matrice est envoyée au GPU par fenêtres directement depuis le fichier (le GPU gère aussi ses morceaux)
         #[cfg(not(feature = "gpu"))]
         return Err("ce programme a été compilé sans GPU : recompiler avec --features gpu".into());
         #[cfg(feature = "gpu")]
         {
-            let m = Matrix::load(fb, p.fscrunch, true);
             let t_init = std::time::Instant::now();
-            let mut gpu = crate::gpu::Gpu::new(&m, blocs, p.gpu_morceau)?;
+            let mut gpu = crate::gpu::Gpu::new(fb, p.fscrunch, blocs, p.gpu_morceau)?;
             if std::env::var_os("SETI_PROFIL").is_some() {
                 eprintln!("  [profil] initialisation GPU (contexte, NVRTC, transfert matrice) : {:?}", t_init.elapsed());
             }

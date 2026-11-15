@@ -52,7 +52,7 @@ impl Matrix {
         let o0 = if reverse { n_total - col0 - ncols } else { col0 };
         let (f0, nf) = (o0 * fscrunch, ncols * fscrunch); // canaux fins lus
         let mut data = vec![0f32; nt * ncols];
-        data.par_chunks_mut(ncols).enumerate().for_each(|(t, out)| {
+        let traite = |t: usize, out: &mut [f32]| {
             let mut row = vec![0f32; nf];
             fb.read_range(t, f0, &mut row);
             if fix_dc {
@@ -63,10 +63,19 @@ impl Matrix {
                     if dc < f0 || dc >= f0 + nf {
                         continue;
                     }
-                    let l = dc - f0;
-                    let lo = l.saturating_sub(32);
-                    let mut nb: Vec<f32> = (lo..(l + 32).min(nf)).filter(|&i| i != l).map(|i| row[i]).collect();
-                    row[l] = median_in_place(&mut nb);
+                    // médiane des voisins lue dans le fichier (et non dans la fenêtre) : le résultat ne
+                    // dépend pas de l'endroit où la fenêtre coupe le voisinage du pic
+                    let lo = dc.saturating_sub(32);
+                    let hi = (dc + 32).min(nch);
+                    let voisins: Vec<f32> = if lo >= f0 && hi <= f0 + nf {
+                        row[lo - f0..hi - f0].to_vec() // voisinage entièrement dans la fenêtre (cas courant)
+                    } else {
+                        let mut v = vec![0f32; hi - lo];
+                        fb.read_range(t, lo, &mut v);
+                        v
+                    };
+                    let mut nb: Vec<f32> = (lo..hi).zip(voisins).filter(|&(i, _)| i != dc).map(|(_, v)| v).collect();
+                    row[dc - f0] = median_in_place(&mut nb);
                 }
             }
             for (o, g) in out.iter_mut().zip(row.chunks_exact(fscrunch)) {
@@ -75,7 +84,15 @@ impl Matrix {
             if reverse {
                 out.reverse();
             }
-        });
+        };
+        if fb.lectures_paralleles() {
+            data.par_chunks_mut(ncols).enumerate().for_each(|(t, out)| traite(t, out));
+        } else {
+            // HDF5 : lectures l'une après l'autre (la bibliothèque parallélise la décompression)
+            for (t, out) in data.chunks_mut(ncols).enumerate() {
+                traite(t, out);
+            }
+        }
         Matrix { nt, n: ncols, data }
     }
 

@@ -79,16 +79,20 @@ pour le cisaillement et l'arbre), puis les candidats bruts sont regroupés et é
 traitement en une seule fois (test `fenetres_identiques_a_un_seul_bloc`, avec des signaux qui traversent
 les frontières, et comparaison sur le fichier de 4 Gio). `SETI_CANAUX_GROSSIERS=<n>` change la taille des
 fenêtres. Sans cette structure (nombre de canaux non multiple de 2^20), le fichier est traité en une
-fois : la mémoire est alors proportionnelle à la taille du fichier. Le GPU charge toujours la matrice
-entière sur le CPU avant l'envoi (~2 copies de la matrice).
+fois : la mémoire est alors proportionnelle à la taille du fichier. Le GPU lit la matrice par
+fenêtres directement depuis le fichier et l'envoie sur la carte (pas de copie complète sur le CPU).
+Les fichiers HDF5 sont lus ligne par ligne (la décompression est parallélisée par la bibliothèque) :
+une lecture parallèle imbriquée avait provoqué un blocage avec le GPU sur le fichier de 4 Gio.
 
-Mesures sur un vrai fichier GBT de 4 Gio (67 M canaux × 16 pas ; Windows, 64 Go de RAM) :
+Mesures (une exécution chacune) sur un vrai fichier GBT de 4 Gio (67 M canaux × 16 pas ; Windows, 64 Go de RAM) :
 
 | | temps | mémoire privée (pic) | working set (pic) |
 |---|---|---|---|
 | seti CPU (fenêtres ~1 Gio, défaut) | 7,4 s | 2,1 Gio | 6,1 Gio (dont ~4 Gio de pages du fichier mappé en mémoire) |
 | seti CPU (fenêtres de 4 canaux grossiers, `SETI_CANAUX_GROSSIERS=4`) | 7,7 s | 0,5 Gio | 4,5 Gio |
-| seti GPU | 3,1 s | 8,5 Gio | 11,6 Gio |
+| seti GPU (matrice envoyée par fenêtres, sans copie complète sur le CPU) | 3,2 s | 4,8 Gio (la mémoire du GPU y est comptée) | 4,5 Gio |
+| seti CPU, fichier `.h5` | 11,6 s | 1,2 Gio | 1,2 Gio |
+| seti GPU, fichier `.h5` | 5,6 s | 4,6 Gio | 0,4 Gio |
 | turboSETI 2.3.2 CPU (64 canaux grossiers, sur le `.h5` converti) | 73 s | 3,0 Gio | 1,7 Gio |
 | turboSETI GPU (CuPy) | 61 s | non remesuré | 1,8 Gio |
 

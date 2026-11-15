@@ -23,6 +23,7 @@
 //! Au plus `CAP_HITS` candidats par bloc de dérive (sinon erreur : bruit mal estimé ou RFI massif).
 
 use crate::dedoppler::{bruit_commun_pas, elague, pas_echantillon, Hit, Matrix, TUILE};
+use crate::filterbank::Filterbank;
 use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 use cudarc::nvrtc::{compile_ptx_with_opts, CompileOptions, Ptx};
 use rayon::prelude::*;
@@ -183,7 +184,8 @@ pub struct Gpu<'a> {
     best: CudaFunction,
     fused_sample: CudaFunction,
     fused_hits: CudaFunction,
-    host: &'a Matrix,
+    fb: &'a Filterbank,
+    fscrunch: usize,
     /// Matrice d'entrée (entière en mode résident, morceau courant sinon).
     m: CudaSlice<f32>,
     resident: bool,
@@ -236,8 +238,11 @@ fn charge_ptx() -> Result<Ptx, String> {
 impl<'a> Gpu<'a> {
     /// `blocs` : nombre de blocs de dérive par sens ; `morceau_force` : impose le mode par morceaux
     /// avec cette largeur de colonnes (tests ; sinon la variable `SETI_GPU_MORCEAU`).
-    pub fn new(mat: &'a Matrix, blocs: usize, morceau_force: Option<usize>) -> Result<Gpu<'a>, String> {
-        let (nt, n) = (mat.nt, mat.n);
+    ///
+    /// La matrice n'est jamais entièrement en mémoire du CPU : elle est lue par fenêtres de colonnes
+    /// directement depuis le fichier et envoyée sur le GPU (mode résident) ou à la demande (par morceaux).
+    pub fn new(fb: &'a Filterbank, fscrunch: usize, blocs: usize, morceau_force: Option<usize>) -> Result<Gpu<'a>, String> {
+        let (nt, n) = (fb.ntimes(), fb.nchans() / fscrunch);
         let ctx = CudaContext::new(0).map_err(e)?;
         let stream = ctx.default_stream();
         let t_fusion = largeur_fusion(nt);
@@ -274,7 +279,28 @@ impl<'a> Gpu<'a> {
                 Some(stream.alloc_zeros::<f32>(nt * cols_loc).map_err(e)?),
             )
         };
-        let m = if resident { stream.clone_htod(&mat.data).map_err(e)? } else { stream.alloc_zeros::<f32>(1).map_err(e)? };
+        let m = if resident {
+            // envoi par fenêtres de ~64 Mi valeurs (256 Mio) : pas de copie complète côté CPU
+            let mut d_m = stream.alloc_zeros::<f32>(nt * n).map_err(e)?;
+            let pas = ((64usize << 20) / nt).max(TUILE);
+            let mut c0 = 0;
+            while c0 < n {
+                let len = pas.min(n - c0);
+                let t_w = std::time::Instant::now();
+                let w = Matrix::load_range(fb, fscrunch, true, c0, len, false);
+                if std::env::var_os("SETI_PROFIL").is_some() {
+                    eprintln!("  [gpu] fenêtre {c0}..{} lue en {:?}", c0 + len, t_w.elapsed());
+                }
+                for t in 0..nt {
+                    let mut dst = d_m.slice_mut(t * n + c0..t * n + c0 + len);
+                    stream.memcpy_htod(&w.data[t * len..(t + 1) * len], &mut dst).map_err(e)?;
+                }
+                c0 += len;
+            }
+            d_m
+        } else {
+            stream.alloc_zeros::<f32>(1).map_err(e)?
+        };
         Ok(Gpu {
             shear: f("shear")?,
             stage: f("stage")?,
@@ -282,7 +308,8 @@ impl<'a> Gpu<'a> {
             best: f("best")?,
             fused_sample: f("fused_sample")?,
             fused_hits: f("fused_hits")?,
-            host: mat,
+            fb,
+            fscrunch,
             m,
             resident,
             morceau,
@@ -307,11 +334,8 @@ impl<'a> Gpu<'a> {
         let src_hi = (c1 + nt + b * (nt - 1)).min(n); // colonnes sources utiles : c0 .. src_hi
         let (lo, hi) = if inverse { (n - src_hi, n - c0) } else { (c0, src_hi) };
         let w = hi - lo;
-        let mut tampon = Vec::with_capacity(nt * w);
-        for t in 0..nt {
-            tampon.extend_from_slice(&self.host.data[t * n + lo..t * n + hi]);
-        }
-        self.m = self.stream.clone_htod(&tampon).map_err(e)?;
+        let fenetre = Matrix::load_range(self.fb, self.fscrunch, true, lo, w, false);
+        self.m = self.stream.clone_htod(&fenetre.data).map_err(e)?;
         Ok((w as u64, lo as u64, src_hi as u64))
     }
 
