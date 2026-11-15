@@ -4,3 +4,9 @@
 /ts_out
 /ts_big
 /ts_real
+/ts_gpu
+/ts_psr
+/ts_psr_cpu
+/ts_psr_cpu2
+/ts_psr_cpu3
+/ts_psr_gpu
