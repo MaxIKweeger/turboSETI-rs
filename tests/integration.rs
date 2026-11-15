@@ -1,0 +1,144 @@
+//! Tests de bout en bout : on fabrique de vrais fichiers .fil (en-tête SIGPROC + données) dans un
+//! dossier temporaire, puis on les passe par la chaîne complète (lecture mmap -> arbre -> candidats).
+
+use seti::filterbank::Filterbank;
+use seti::search::{search, Params};
+use std::path::PathBuf;
+
+struct Lcg(u64);
+impl Lcg {
+    fn exp(&mut self) -> f32 {
+        // bruit de puissance de moyenne 1 (loi exponentielle), déterministe
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let u = (((self.0 >> 40) as f32) + 0.5) / (1u64 << 24) as f32;
+        -u.ln()
+    }
+}
+
+fn kw(out: &mut Vec<u8>, k: &str) {
+    out.extend((k.len() as u32).to_le_bytes());
+    out.extend(k.as_bytes());
+}
+
+const FCH1: f64 = 8421.0;
+const FOFF: f64 = -2.793_967_723_846_435_5e-6; // MHz, comme Voyager (2,794 Hz)
+const TSAMP: f64 = 18.253611008;
+
+/// Fichier de `nt` pas de temps x `nchans` canaux de bruit, avec des signaux injectés :
+/// (canal de départ, dérive en canaux par pas de temps (signée), amplitude).
+fn fabrique(nom: &str, nt: usize, nchans: usize, signaux: &[(usize, f64, f32)]) -> PathBuf {
+    let mut b = Vec::new();
+    kw(&mut b, "HEADER_START");
+    kw(&mut b, "source_name");
+    b.extend(5u32.to_le_bytes());
+    b.extend(b"TESTS");
+    kw(&mut b, "nbits"); b.extend(32u32.to_le_bytes());
+    kw(&mut b, "nchans"); b.extend((nchans as u32).to_le_bytes());
+    kw(&mut b, "nifs"); b.extend(1u32.to_le_bytes());
+    kw(&mut b, "fch1"); b.extend(FCH1.to_le_bytes());
+    kw(&mut b, "foff"); b.extend(FOFF.to_le_bytes());
+    kw(&mut b, "tsamp"); b.extend(TSAMP.to_le_bytes());
+    kw(&mut b, "tstart"); b.extend(57000.0f64.to_le_bytes());
+    kw(&mut b, "HEADER_END");
+    // décalage volontairement non multiple de 4 : l'en-tête ci-dessus a une longueur quelconque
+    let mut rng = Lcg(2024);
+    let mut data: Vec<f32> = (0..nt * nchans).map(|_| rng.exp()).collect();
+    for &(c0, pente, amp) in signaux {
+        for t in 0..nt {
+            let c = (c0 as f64 + pente * t as f64).round() as usize;
+            data[t * nchans + c] += amp;
+        }
+    }
+    for v in &data {
+        b.extend(v.to_le_bytes());
+    }
+    let dir = std::env::temp_dir().join("seti_tests");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(nom);
+    std::fs::write(&path, b).unwrap();
+    path
+}
+
+fn dans(c: &seti::dat::Candidat, canal: usize, derive_hz_s: f64) -> bool {
+    c.index.abs_diff(canal) <= 3 && (c.drift_hz_s - derive_hz_s).abs() < 0.02
+}
+
+fn hz_par_s(canaux_par_pas: f64) -> f64 {
+    // dérive en Hz/s ; l'indice de canal croît quand la fréquence baisse (foff < 0)
+    -canaux_par_pas * FOFF.abs() * 1e6 / TSAMP
+}
+
+#[test]
+fn trouve_deux_signaux_de_derives_opposees() {
+    let path = fabrique("deux.fil", 16, 1 << 17, &[(30_000, 1.0, 12.0), (90_000, -0.5, 12.0)]);
+    let fb = Filterbank::open(&path).unwrap();
+    let p = Params { fscrunch: 1, snr_min: 15.0, max_drift_hz_s: 0.5 };
+    let c = search(&fb, &p).unwrap();
+    assert!(c.iter().any(|x| dans(x, 30_000, hz_par_s(1.0))), "signal 1 absent : {c:?}");
+    assert!(c.iter().any(|x| dans(x, 90_000, hz_par_s(-0.5))), "signal 2 absent : {c:?}");
+}
+
+#[test]
+fn derive_superieure_a_un_canal_par_pas() {
+    // 2,4 canaux/pas : impossible pour un arbre de Taylor simple, il faut les blocs de dérive
+    let path = fabrique("rapide.fil", 16, 1 << 17, &[(50_000, 2.4, 14.0)]);
+    let fb = Filterbank::open(&path).unwrap();
+    let p = Params { fscrunch: 1, snr_min: 15.0, max_drift_hz_s: 1.0 };
+    let c = search(&fb, &p).unwrap();
+    assert!(c.iter().any(|x| dans(x, 50_000, hz_par_s(2.4))), "{c:?}");
+}
+
+#[test]
+fn bruit_seul_ne_donne_aucun_candidat() {
+    let path = fabrique("bruit.fil", 16, 1 << 17, &[]);
+    let fb = Filterbank::open(&path).unwrap();
+    let c = search(&fb, &Params { snr_min: 25.0, ..Params::default() }).unwrap();
+    assert!(c.is_empty(), "faux positifs : {c:?}");
+}
+
+#[test]
+fn deux_signaux_proches_sont_fusionnes_en_un() {
+    // même élagage que turboSETI : un seul candidat dans une fenêtre de 2 x dérive max
+    let path = fabrique("proches.fil", 16, 1 << 17, &[(40_000, 0.0, 12.0), (40_010, 0.0, 10.0)]);
+    let fb = Filterbank::open(&path).unwrap();
+    let c = search(&fb, &Params { snr_min: 15.0, max_drift_hz_s: 0.2, ..Params::default() }).unwrap();
+    let proches = c.iter().filter(|x| x.index.abs_diff(40_000) < 100).count();
+    assert_eq!(proches, 1, "{c:?}");
+}
+
+#[test]
+fn nombre_de_pas_de_temps_non_puissance_de_2_refuse() {
+    let path = fabrique("douze.fil", 12, 1 << 14, &[]);
+    let fb = Filterbank::open(&path).unwrap();
+    let e = search(&fb, &Params::default()).unwrap_err();
+    assert!(e.contains("puissance de 2"), "{e}");
+}
+
+#[test]
+fn fichier_tronque_ou_inconnu_est_refuse() {
+    let dir = std::env::temp_dir().join("seti_tests");
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("pas_un_fil.fil");
+    std::fs::write(&p, b"ceci n'est pas un filterbank").unwrap();
+    assert!(Filterbank::open(&p).is_err());
+    assert!(Filterbank::open(dir.join("inexistant.fil")).is_err());
+}
+
+/// Vrai fichier Voyager (non versionné, 64 Mio) : test ignoré s'il est absent.
+#[test]
+fn voyager_si_present() {
+    let p = std::path::Path::new("data/voyager.fil");
+    if !p.exists() {
+        eprintln!("data/voyager.fil absent : test ignoré");
+        return;
+    }
+    let fb = Filterbank::open(p).unwrap();
+    let c = search(&fb, &Params::default()).unwrap();
+    assert_eq!(c.len(), 3, "{c:?}");
+    // résultats identiques à turboSETI 2.3.2 (-M 1 -s 25) : porteuse + 2 bandes latérales
+    assert_eq!((c[0].index, (c[0].drift_hz_s * 1e4).round() as i64), (747_929, -3776));
+    let mut idx: Vec<usize> = c[1..].iter().map(|x| x.index).collect();
+    idx.sort();
+    assert_eq!(idx, vec![739_933, 756_037]);
+    assert!(c[1..].iter().all(|x| (x.drift_hz_s + 0.3980).abs() < 1e-3));
+}
