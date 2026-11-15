@@ -12,11 +12,13 @@ pub struct Params {
     pub snr_min: f64,
     /// Dérive maximale recherchée, en valeur absolue (Hz/s), dans les deux sens.
     pub max_drift_hz_s: f64,
+    /// Utiliser le GPU (CUDA) ; nécessite la fonctionnalité `gpu` à la compilation.
+    pub gpu: bool,
 }
 
 impl Default for Params {
     fn default() -> Self {
-        Self { fscrunch: 1, snr_min: 25.0, max_drift_hz_s: 1.0 }
+        Self { fscrunch: 1, snr_min: 25.0, max_drift_hz_s: 1.0, gpu: false }
     }
 }
 
@@ -62,11 +64,38 @@ pub fn search(fb: &Filterbank, p: &Params) -> Result<Vec<Candidat>, String> {
     // Bruit estimé par canal grossier (2^20 canaux fins) si le fichier en contient plusieurs.
     let segment = if fb.nchans() % COARSE == 0 { COARSE / p.fscrunch } else { usize::MAX };
 
+    #[cfg(feature = "gpu")]
+    let mut gpu = if p.gpu {
+        let t_init = std::time::Instant::now();
+        let g = crate::gpu::Gpu::new(&m)?;
+        if std::env::var_os("SETI_PROFIL").is_some() {
+            eprintln!("  [profil] initialisation GPU (contexte, NVRTC, transfert matrice) : {:?}", t_init.elapsed());
+        }
+        Some(g)
+    } else {
+        None
+    };
+    #[cfg(not(feature = "gpu"))]
+    if p.gpu {
+        return Err("ce programme a été compilé sans GPU : recompiler avec --features gpu".into());
+    }
+
     let mut cands: Vec<Candidat> = Vec::new();
     for inverse in [false, true] {
+        #[cfg(feature = "gpu")]
+        let mat = if gpu.is_some() { None } else if inverse { Some(m.reversed()) } else { Some(Matrix { nt, n: m.n, data: m.data.clone() }) };
+        #[cfg(not(feature = "gpu"))]
         let mat = if inverse { m.reversed() } else { Matrix { nt, n: m.n, data: m.data.clone() } };
         for b in 0..r.blocs_par_sens {
-            for mut hit in search_block(&mat, b, p.snr_min, fenetre, TUILE, segment) {
+            #[cfg(feature = "gpu")]
+            let hits = match (&mut gpu, &mat) {
+                (Some(g), _) => g.search_block(b, inverse, p.snr_min, fenetre, TUILE, segment)?,
+                (None, Some(mat)) => search_block(mat, b, p.snr_min, fenetre, TUILE, segment),
+                _ => unreachable!(),
+            };
+            #[cfg(not(feature = "gpu"))]
+            let hits = search_block(&mat, b, p.snr_min, fenetre, TUILE, segment);
+            for mut hit in hits {
                 hit.drift += b * (nt - 1);
                 let (canal, sens) = if inverse { (m.n - 1 - hit.channel, -1.0) } else { (hit.channel, 1.0) };
                 let c_orig = canal * p.fscrunch;

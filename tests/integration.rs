@@ -72,7 +72,7 @@ fn hz_par_s(canaux_par_pas: f64) -> f64 {
 fn trouve_deux_signaux_de_derives_opposees() {
     let path = fabrique("deux.fil", 16, 1 << 17, &[(30_000, 1.0, 12.0), (90_000, -0.5, 12.0)]);
     let fb = Filterbank::open(&path).unwrap();
-    let p = Params { fscrunch: 1, snr_min: 15.0, max_drift_hz_s: 0.5 };
+    let p = Params { fscrunch: 1, snr_min: 15.0, max_drift_hz_s: 0.5, ..Params::default() };
     let c = search(&fb, &p).unwrap();
     assert!(c.iter().any(|x| dans(x, 30_000, hz_par_s(1.0))), "signal 1 absent : {c:?}");
     assert!(c.iter().any(|x| dans(x, 90_000, hz_par_s(-0.5))), "signal 2 absent : {c:?}");
@@ -83,7 +83,7 @@ fn derive_superieure_a_un_canal_par_pas() {
     // 2,4 canaux/pas : impossible pour un arbre de Taylor simple, il faut les blocs de dérive
     let path = fabrique("rapide.fil", 16, 1 << 17, &[(50_000, 2.4, 14.0)]);
     let fb = Filterbank::open(&path).unwrap();
-    let p = Params { fscrunch: 1, snr_min: 15.0, max_drift_hz_s: 1.0 };
+    let p = Params { fscrunch: 1, snr_min: 15.0, max_drift_hz_s: 1.0, ..Params::default() };
     let c = search(&fb, &p).unwrap();
     assert!(c.iter().any(|x| dans(x, 50_000, hz_par_s(2.4))), "{c:?}");
 }
@@ -141,4 +141,21 @@ fn voyager_si_present() {
     idx.sort();
     assert_eq!(idx, vec![739_933, 756_037]);
     assert!(c[1..].iter().all(|x| (x.drift_hz_s + 0.3980).abs() < 1e-3));
+}
+
+/// Le GPU doit donner exactement les mêmes candidats que le CPU (nécessite un GPU CUDA).
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_identique_au_cpu() {
+    let path = fabrique("gpu.fil", 16, 1 << 17, &[(30_000, 2.2, 12.0), (90_000, -0.7, 12.0), (50_000, 0.0, 14.0)]);
+    let fb = Filterbank::open(&path).unwrap();
+    let cpu = search(&fb, &Params { snr_min: 15.0, max_drift_hz_s: 1.0, ..Params::default() }).unwrap();
+    let gpu = search(&fb, &Params { snr_min: 15.0, max_drift_hz_s: 1.0, gpu: true, ..Params::default() }).unwrap();
+    assert!(cpu.len() >= 3);
+    assert_eq!(cpu.len(), gpu.len());
+    for (a, b) in cpu.iter().zip(&gpu) {
+        assert_eq!(a.index, b.index);
+        assert!((a.drift_hz_s - b.drift_hz_s).abs() < 1e-9);
+        assert!((a.snr - b.snr).abs() < 1e-6 * a.snr.abs().max(1.0), "{} vs {}", a.snr, b.snr);
+    }
 }

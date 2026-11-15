@@ -18,6 +18,7 @@ target/release/seti <fichier.fil> [fscrunch=1] [snr=25] [max_drift_hz_s=1.0] [so
 - `fscrunch` : nombre de canaux adjacents sommés avant la recherche (1 = résolution complète).
 - `snr` : seuil de détection, en écarts-types robustes (médiane/MAD).
 - `max_drift_hz_s` : dérive maximale recherchée, dans les deux sens.
+- `--gpu` : calcul sur GPU NVIDIA (voir « GPU » ci-dessous).
 - Sortie par défaut : `<fichier>.dat`.
 
 Le fichier doit être en `float32` (`nbits = 32`), avec un nombre de pas de temps qui est une
@@ -64,6 +65,30 @@ bandes latérales à ±22,66 kHz, −0,398 Hz/s) sont **identiques à ceux de tu
 canal et dérive. Sur le fichier synthétique, les 2 signaux injectés sont retrouvés aux bons canaux,
 avec les mêmes dérives que turboSETI.
 
+## GPU (optionnel)
+
+```
+cargo build --release --features gpu
+target/release/seti <fichier.fil> --gpu
+```
+
+Moteur CUDA (crate `cudarc`, noyaux compilés à l'exécution avec NVRTC ; testé avec CUDA Toolkit 13.3
+et une RTX 4070 Ti). Mêmes étapes que le CPU ; **résultats identiques** au CPU (mêmes candidats, canaux,
+dérives et SNR) sur les 3 fichiers de test, et un test automatique (`gpu_identique_au_cpu`).
+
+Mesures (analyse complète, initialisation GPU de ~0,2 s comprise) :
+
+| Fichier | CPU | GPU |
+|---|---|---|
+| Voyager, 64 Mio (16 pas) | 0,20 s | 0,25 s |
+| Synthétique, 256 Mio (64 pas) | 1,14 s | 0,48 s |
+| Réel GBT, 504 Mio (66 M canaux, 2 pas) | 3,45 s | 2,12 s |
+
+Le gain est modeste : sur ces fichiers le temps est dominé par l'initialisation, les transferts et
+l'estimation du bruit côté CPU. Limites : les 3 matrices (entrée + 2 tampons) doivent tenir dans la
+mémoire du GPU (pas de découpage), arbre en mémoire globale (non fusionné en mémoire partagée),
+au plus 8 Mi candidats par bloc.
+
 ## Écarts avec turboSETI et limites
 
 - Les valeurs de **SNR** ne sont pas comparables (estimation du bruit différente).
@@ -74,7 +99,6 @@ avec les mêmes dérives que turboSETI.
   256 Mio synthétiques. Aucun test sur des fichiers Breakthrough Listen de plusieurs Gio ni sur des
   fichiers à beaucoup de pas de temps ET beaucoup de canaux.
 - La taille de canal grossier (2^20) est codée en dur (convention GBT/GUPPI).
-- Pas de GPU (turboSETI en propose un, non testé ici).
 - Les effets de bord (les `nt` derniers canaux) sont ignorés.
 
 ## Tests

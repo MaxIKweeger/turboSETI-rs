@@ -183,7 +183,7 @@ pub fn find_hits(sums: &[f32], nt: usize, n: usize, snr_min: f64, fenetre: usize
 }
 
 /// Médiane et MAD x 1,4826 de l'ensemble des lignes, sur un sous-échantillon régulier (~65 536 valeurs).
-fn bruit_commun<'a>(lignes: impl Iterator<Item = &'a [f32]>) -> (f32, f64) {
+pub(crate) fn bruit_commun<'a>(lignes: impl Iterator<Item = &'a [f32]>) -> (f32, f64) {
     let lignes: Vec<&[f32]> = lignes.collect();
     let total: usize = lignes.iter().map(|l| l.len()).sum();
     let pas = (total / 65536).max(1);

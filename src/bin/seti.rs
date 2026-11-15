@@ -3,16 +3,19 @@ use seti::filterbank::Filterbank;
 use seti::search::{resume, search, Params};
 use std::time::Instant;
 
-const USAGE: &str = "usage : seti <fichier.fil> [fscrunch=1] [snr=25] [max_drift_hz_s=1.0] [sortie.dat]";
+const USAGE: &str = "usage : seti <fichier.fil> [fscrunch=1] [snr=25] [max_drift_hz_s=1.0] [sortie.dat] [--gpu]";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let a: Vec<String> = std::env::args().collect();
+    let mut a: Vec<String> = std::env::args().collect();
+    let gpu = a.iter().any(|x| x == "--gpu");
+    a.retain(|x| x != "--gpu");
     let path = a.get(1).ok_or(USAGE)?;
     let d = Params::default();
     let p = Params {
         fscrunch: a.get(2).map(|s| s.parse()).transpose()?.unwrap_or(d.fscrunch),
         snr_min: a.get(3).map(|s| s.parse()).transpose()?.unwrap_or(d.snr_min),
         max_drift_hz_s: a.get(4).map(|s| s.parse()).transpose()?.unwrap_or(d.max_drift_hz_s),
+        gpu,
     };
     let sortie = a.get(5).cloned().unwrap_or_else(|| format!("{}.dat", path.trim_end_matches(".fil")));
 
