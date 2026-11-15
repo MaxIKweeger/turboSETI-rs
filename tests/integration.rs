@@ -159,3 +159,33 @@ fn gpu_identique_au_cpu() {
         assert!((a.snr - b.snr).abs() < 1e-6 * a.snr.abs().max(1.0), "{} vs {}", a.snr, b.snr);
     }
 }
+
+/// Lecture HDF5 : le .h5 d'origine Breakthrough Listen (non versionné) doit donner exactement les
+/// mêmes candidats que le .fil de la même observation. Ignoré si un des fichiers est absent.
+#[cfg(feature = "hdf5")]
+#[test]
+fn hdf5_identique_au_fil_si_present() {
+    let (fil, h5) = (std::path::Path::new("data/voyager.fil"), std::path::Path::new("data/voyager_bl.h5"));
+    if !fil.exists() || !h5.exists() {
+        eprintln!("data/voyager.fil ou data/voyager_bl.h5 absent : test ignoré");
+        return;
+    }
+    let a = search(&Filterbank::open(fil).unwrap(), &Params::default()).unwrap();
+    let fb5 = Filterbank::open(h5).unwrap();
+    assert_eq!((fb5.nchans(), fb5.ntimes()), (1_048_576, 16));
+    let b = search(&fb5, &Params::default()).unwrap();
+    assert_eq!(a.len(), 3);
+    assert_eq!(a.len(), b.len());
+    for (x, y) in a.iter().zip(&b) {
+        assert_eq!(x.index, y.index);
+        assert!((x.drift_hz_s - y.drift_hz_s).abs() < 1e-9);
+        assert!((x.snr - y.snr).abs() < 1e-6 * x.snr.abs());
+    }
+}
+
+#[cfg(not(feature = "hdf5"))]
+#[test]
+fn hdf5_sans_la_fonctionnalite_donne_une_erreur_claire() {
+    let e = Filterbank::open("data/n_importe_quoi.h5").err().expect("doit échouer");
+    assert!(e.to_string().contains("--features hdf5"), "{e}");
+}

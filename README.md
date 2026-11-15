@@ -21,6 +21,12 @@ target/release/seti <fichier.fil> [fscrunch=1] [snr=25] [max_drift_hz_s=1.0] [so
 - `--gpu` : calcul sur GPU NVIDIA (voir « GPU » ci-dessous).
 - Sortie par défaut : `<fichier>.dat`.
 
+Fichiers HDF5 (`.h5`, format Breakthrough Listen / blimpy : jeu de données `data` en
+temps × polarisations × canaux, filtre bitshuffle + LZ4) : compiler avec `--features hdf5`
+(bibliothèque Rust pure `rust-hdf5`, aucune bibliothèque C à installer), puis
+`seti fichier.h5`. L'extension `.h5`/`.hdf5` choisit le lecteur. Sans cette option, un `.h5` est
+refusé avec un message clair.
+
 Le fichier doit être en `float32` (`nbits = 32`), avec un nombre de pas de temps qui est une
 puissance de 2. Les autres cas sont refusés avec un message d'erreur (pas gérés pour l'instant).
 
@@ -94,7 +100,11 @@ au plus 8 Mi candidats par bloc.
 - Les valeurs de **SNR** ne sont pas comparables (estimation du bruit différente).
 - RA, DEC, SEFD et numéro de canal grossier ne sont pas lus : écrits `N/A` / 0 dans le `.dat`.
 - Seuls `float32` et un nombre de pas de temps en puissance de 2 sont gérés ; une seule polarisation
-  (la première) ; pas de HDF5 (`.h5`).
+  (la première).
+- HDF5 : validé sur 4 fichiers (le `.h5` d'origine Breakthrough Listen de Voyager et 3 fichiers
+  convertis par blimpy) avec résultats identiques au `.fil` ; chaque ligne temporelle est lue puis
+  décompressée, le fichier n'est pas utilisé « en place ». Non testé : autres filtres, fichiers
+  multi-polarisations, fichiers HDF5 corrompus.
 - Gros volumes : testé jusqu'à 504 Mio (un seul vrai fichier de cette taille, 2 pas de temps) et
   256 Mio synthétiques. Aucun test sur des fichiers Breakthrough Listen de plusieurs Gio ni sur des
   fichiers à beaucoup de pas de temps ET beaucoup de canaux.

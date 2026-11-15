@@ -1,23 +1,41 @@
-//! Fichier filterbank ouvert en mémoire mappée.
+//! Fichier filterbank : SIGPROC `.fil` (mémoire mappée) ou HDF5 `.h5` (fonctionnalité `hdf5`).
 //!
-//! Disposition supposée (à confirmer sur données réelles, cf. test Voyager) :
-//! pour chaque échantillon de temps, `nifs` spectres de `nchans` valeurs f32 little-endian.
+//! `.fil` : pour chaque échantillon de temps, `nifs` spectres de `nchans` valeurs f32 little-endian.
 //! Attention : `data_offset` n'est pas forcément multiple de 4 (382 pour Voyager), donc
 //! on ne peut pas réinterpréter les octets en `&[f32]` : on décode valeur par valeur.
+//!
+//! `.h5` (format Breakthrough Listen / blimpy) : jeu de données `data` de forme
+//! (temps, polarisations, canaux) en f32, et attributs `fch1`, `foff`, `tsamp`, `tstart`,
+//! `nchans`, `nifs`, `nbits`, `source_name` sur ce jeu de données.
 
 use crate::header::Header;
 use memmap2::Mmap;
-use rayon::prelude::*;
 use std::fs::File;
 use std::path::Path;
 
+enum Source {
+    Fil(Mmap),
+    #[cfg(feature = "hdf5")]
+    H5 { ds: rust_hdf5::H5Dataset, _fichier: rust_hdf5::H5File, ntimes: usize },
+}
+
 pub struct Filterbank {
     pub header: Header,
-    mmap: Mmap,
+    source: Source,
 }
 
 impl Filterbank {
+    /// Ouvre un fichier selon son extension : `.h5`/`.hdf5` (HDF5), sinon `.fil` (SIGPROC).
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Box<dyn std::error::Error>> {
+        let path = path.as_ref();
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if ext == "h5" || ext == "hdf5" {
+            return Self::open_h5(path);
+        }
+        Self::open_fil(path)
+    }
+
+    fn open_fil(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
         let f = File::open(path)?;
         // SAFETY : fichier en lecture seule ; on suppose qu'il n'est pas modifié pendant l'analyse.
         let mmap = unsafe { Mmap::map(&f)? };
@@ -25,16 +43,65 @@ impl Filterbank {
         if header.nbits != 32 {
             return Err(format!("nbits = {} non géré (seul 32 est géré pour l'instant)", header.nbits).into());
         }
-        let fb = Self { header, mmap };
-        if fb.data().len() % fb.bytes_per_sample() != 0 {
+        let fb = Self { header, source: Source::Fil(mmap) };
+        let (octets, par_echantillon) = match &fb.source {
+            Source::Fil(m) => (m.len() - fb.header.data_offset, fb.bytes_per_sample()),
+            #[cfg(feature = "hdf5")]
+            _ => unreachable!(),
+        };
+        if octets % par_echantillon != 0 {
             return Err("taille des données incohérente avec l'en-tête".into());
         }
         Ok(fb)
     }
 
-    fn data(&self) -> &[u8] {
-        &self.mmap[self.header.data_offset..]
+    #[cfg(feature = "hdf5")]
+    fn open_h5(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        let fichier = rust_hdf5::H5File::open(path).map_err(|e| format!("ouverture HDF5 : {e:?}"))?;
+        let ds = fichier.dataset("data").map_err(|e| format!("jeu de données « data » absent : {e:?}"))?;
+        let forme = ds.shape();
+        if forme.len() != 3 {
+            return Err(format!("forme HDF5 inattendue {forme:?} (attendu : temps x polarisations x canaux)").into());
+        }
+        let num = |nom: &str| -> Result<f64, String> {
+            let a = ds.attr(nom).map_err(|e| format!("attribut « {nom} » absent : {e:?}"))?;
+            // les flottants se lisent en f64, les entiers (nbits, nchans...) en i64 (la lecture
+            // d'un entier en f64 est refusée par la bibliothèque)
+            let v: Vec<f64> = a
+                .read_numeric_as::<f64>()
+                .or_else(|_| a.read_numeric_as::<i64>().map(|v| v.into_iter().map(|x| x as f64).collect()))
+                .map_err(|e| format!("attribut « {nom} » illisible : {e:?}"))?;
+            v.first().copied().ok_or_else(|| format!("attribut « {nom} » vide"))
+        };
+        let nbits = num("nbits")? as u32;
+        if nbits != 32 {
+            return Err(format!("nbits = {nbits} non géré (seul 32 est géré pour l'instant)").into());
+        }
+        let header = Header {
+            source_name: ds.attr("source_name").ok().and_then(|a| a.read_string().ok()),
+            nbits,
+            nchans: forme[2] as u32,
+            nifs: forme[1] as u32,
+            fch1: num("fch1")?,
+            foff: num("foff")?,
+            tstart: num("tstart")?,
+            tsamp: num("tsamp")?,
+            nsamples: None,
+            data_offset: 0,
+        };
+        if let Ok(nc) = num("nchans") {
+            if nc as usize != forme[2] {
+                return Err(format!("attribut nchans ({nc}) différent de la forme du jeu de données ({})", forme[2]).into());
+            }
+        }
+        Ok(Self { header, source: Source::H5 { ds, _fichier: fichier, ntimes: forme[0] } })
     }
+
+    #[cfg(not(feature = "hdf5"))]
+    fn open_h5(_path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        Err("lecture HDF5 non compilée : recompiler avec --features hdf5".into())
+    }
+
     fn bytes_per_sample(&self) -> usize {
         4 * self.header.nchans as usize * self.header.nifs as usize
     }
@@ -42,41 +109,30 @@ impl Filterbank {
         self.header.nchans as usize
     }
     pub fn ntimes(&self) -> usize {
-        self.data().len() / self.bytes_per_sample()
+        match &self.source {
+            Source::Fil(m) => (m.len() - self.header.data_offset) / self.bytes_per_sample(),
+            #[cfg(feature = "hdf5")]
+            Source::H5 { ntimes, .. } => *ntimes,
+        }
     }
 
     /// Copie le spectre (1re polarisation) du pas de temps `t` dans `out`.
     pub fn read_row(&self, t: usize, out: &mut [f32]) {
         let n = self.nchans();
         assert_eq!(out.len(), n);
-        let start = t * self.bytes_per_sample();
-        let bytes = &self.data()[start..start + 4 * n];
-        for (o, c) in out.iter_mut().zip(bytes.chunks_exact(4)) {
-            *o = f32::from_le_bytes(c.try_into().unwrap());
-        }
-    }
-
-    /// Spectre moyenné sur le temps, parallélisé par blocs de canaux.
-    pub fn mean_spectrum(&self) -> Vec<f32> {
-        let n = self.nchans();
-        let nt = self.ntimes();
-        let stride = self.bytes_per_sample();
-        let data = self.data();
-        let mut out = vec![0f32; n];
-        out.par_chunks_mut(16384).enumerate().for_each(|(ci, chunk)| {
-            let c0 = ci * 16384;
-            for t in 0..nt {
-                let base = t * stride + 4 * c0;
-                let bytes = &data[base..base + 4 * chunk.len()];
-                for (o, c) in chunk.iter_mut().zip(bytes.chunks_exact(4)) {
-                    *o += f32::from_le_bytes(c.try_into().unwrap());
+        match &self.source {
+            Source::Fil(m) => {
+                let start = self.header.data_offset + t * self.bytes_per_sample();
+                let bytes = &m[start..start + 4 * n];
+                for (o, c) in out.iter_mut().zip(bytes.chunks_exact(4)) {
+                    *o = f32::from_le_bytes(c.try_into().unwrap());
                 }
             }
-            for o in chunk.iter_mut() {
-                *o /= nt as f32;
+            #[cfg(feature = "hdf5")]
+            Source::H5 { ds, .. } => {
+                ds.read_slice_into::<f32>(out, &[t, 0, 0], &[1, 1, n]).expect("lecture HDF5 impossible");
             }
-        });
-        out
+        }
     }
 
     /// Fréquence (MHz) du canal `i`.
