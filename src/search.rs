@@ -1,7 +1,7 @@
 //! Recherche complète de signaux à bande étroite dans un fichier filterbank.
 
 use crate::dat::Candidat;
-use crate::dedoppler::{search_block, Matrix, TUILE};
+use crate::dedoppler::{search_block, Matrix, COARSE, TUILE};
 use crate::filterbank::Filterbank;
 
 #[derive(Debug, Clone)]
@@ -59,12 +59,14 @@ pub fn search(fb: &Filterbank, p: &Params) -> Result<Vec<Candidat>, String> {
     let max_ch = (p.max_drift_hz_s * span / r.df_hz).ceil() as usize;
     // Fenêtre d'élagage comme turboSETI (tophitsearch) : 2 x dérive max en canaux.
     let fenetre = 2 * max_ch;
+    // Bruit estimé par canal grossier (2^20 canaux fins) si le fichier en contient plusieurs.
+    let segment = if fb.nchans() % COARSE == 0 { COARSE / p.fscrunch } else { usize::MAX };
 
     let mut cands: Vec<Candidat> = Vec::new();
     for inverse in [false, true] {
         let mat = if inverse { m.reversed() } else { Matrix { nt, n: m.n, data: m.data.clone() } };
         for b in 0..r.blocs_par_sens {
-            for mut hit in search_block(&mat, b, p.snr_min, fenetre, TUILE) {
+            for mut hit in search_block(&mat, b, p.snr_min, fenetre, TUILE, segment) {
                 hit.drift += b * (nt - 1);
                 let (canal, sens) = if inverse { (m.n - 1 - hit.channel, -1.0) } else { (hit.channel, 1.0) };
                 let c_orig = canal * p.fscrunch;
@@ -82,9 +84,12 @@ pub fn search(fb: &Filterbank, p: &Params) -> Result<Vec<Candidat>, String> {
     }
     // Élagage final entre blocs et entre les deux sens : on garde le plus fort dans la fenêtre.
     cands.sort_by(|x, y| y.snr.total_cmp(&x.snr));
+    let w = fenetre * p.fscrunch;
+    let mut gardes: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
     let mut uniques: Vec<Candidat> = Vec::new();
     for c in cands {
-        if uniques.iter().all(|u| u.index.abs_diff(c.index) > fenetre * p.fscrunch) {
+        if gardes.range(c.index.saturating_sub(w)..=c.index.saturating_add(w)).next().is_none() {
+            gardes.insert(c.index);
             uniques.push(c);
         }
     }

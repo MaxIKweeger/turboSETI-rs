@@ -18,6 +18,9 @@
 use crate::filterbank::Filterbank;
 use rayon::prelude::*;
 
+/// Taille (en canaux fins) d'un canal grossier pour les produits GBT/GUPPI : 2^20.
+pub const COARSE: usize = 1 << 20;
+
 pub struct Matrix {
     pub nt: usize,
     pub n: usize,
@@ -41,10 +44,14 @@ impl Matrix {
             let mut row = vec![0f32; nch];
             fb.read_row(t, &mut row);
             if fix_dc {
-                let dc = nch / 2;
-                let lo = dc.saturating_sub(32);
-                let mut nb: Vec<f32> = (lo..dc + 32).filter(|&i| i != dc).map(|i| row[i]).collect();
-                row[dc] = median_in_place(&mut nb);
+                // Un pic DC au centre de chaque canal grossier de l'instrument (2^20 canaux fins
+                // pour les produits GBT/GUPPI ; un seul pic au milieu si la taille n'est pas un multiple).
+                let coarse = if nch % COARSE == 0 { COARSE } else { nch };
+                for dc in (coarse / 2..nch).step_by(coarse) {
+                    let lo = dc.saturating_sub(32);
+                    let mut nb: Vec<f32> = (lo..(dc + 32).min(nch)).filter(|&i| i != dc).map(|i| row[i]).collect();
+                    row[dc] = median_in_place(&mut nb);
+                }
             }
             for (o, g) in out.iter_mut().zip(row.chunks_exact(fscrunch)) {
                 *o = g.iter().sum();
@@ -190,9 +197,14 @@ fn bruit_commun<'a>(lignes: impl Iterator<Item = &'a [f32]>) -> (f32, f64) {
 /// Garde le candidat le plus fort, écarte ceux à moins de `fenetre` canaux de lui, et ainsi de suite.
 pub fn elague(mut cands: Vec<Hit>, fenetre: usize) -> Vec<Hit> {
     cands.sort_by(|a, b| b.snr.total_cmp(&a.snr));
+    // canaux déjà gardés, triés : on teste le voisin le plus proche de chaque côté en O(log K)
+    let mut canaux: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
     let mut gardes: Vec<Hit> = Vec::new();
     for c in cands {
-        if gardes.iter().all(|g| g.channel.abs_diff(c.channel) > fenetre) {
+        let ch = c.channel;
+        let trop_proche = canaux.range(ch.saturating_sub(fenetre)..=ch.saturating_add(fenetre)).next().is_some();
+        if !trop_proche {
+            canaux.insert(ch);
             gardes.push(c);
         }
     }
@@ -248,7 +260,7 @@ fn remplit_tuile(m: &Matrix, b: usize, f0: usize, w: usize, tuile: &mut [f32]) {
 /// aucune matrice intermédiaire. Le bruit (médiane/MAD commune à toutes les dérives) est estimé en une première
 /// passe sur ~32 tuiles régulièrement réparties (toutes si la matrice est petite).
 /// Renvoie les candidats déjà élagués ; `drift` = j dans le bloc (ajouter b*(nt-1) pour le total).
-pub fn search_block(m: &Matrix, b: usize, snr_min: f64, fenetre: usize, tuile: usize) -> Vec<Hit> {
+pub fn search_block(m: &Matrix, b: usize, snr_min: f64, fenetre: usize, tuile: usize, segment: usize) -> Vec<Hit> {
     let (nt, n) = (m.nt, m.n);
     assert!(nt.is_power_of_two());
     let valid_n = n.saturating_sub(nt);
@@ -257,8 +269,17 @@ pub fn search_block(m: &Matrix, b: usize, snr_min: f64, fenetre: usize, tuile: u
     if ntuiles == 0 {
         return Vec::new();
     }
-    let pas = (ntuiles / 32).max(1);
-    let echantillon: Vec<usize> = (0..ntuiles).step_by(pas).collect();
+    // Le bruit est estimé séparément dans chaque « segment » de canaux (un canal grossier de
+    // l'instrument), car la réponse de l'instrument varie beaucoup sur une bande large.
+    let seg_tuiles = (segment / tuile).max(1);
+    let nseg = ntuiles.div_ceil(seg_tuiles);
+    let seg_de = |ti: usize| ti / seg_tuiles;
+    let mut echantillon: Vec<usize> = Vec::new();
+    for s in 0..nseg {
+        let (a, z) = (s * seg_tuiles, ((s + 1) * seg_tuiles).min(ntuiles));
+        let pas = ((z - a) / 32).max(1);
+        echantillon.extend((a..z).step_by(pas));
+    }
 
     let calcule = |ti: usize, cur: &mut Vec<f32>, next: &mut Vec<f32>| {
         remplit_tuile(m, b, ti * tuile, w, cur);
@@ -266,39 +287,63 @@ pub fn search_block(m: &Matrix, b: usize, snr_min: f64, fenetre: usize, tuile: u
     };
     let nouveaux = || (vec![0f32; nt * w], vec![0f32; nt * w]);
 
+    let profil = std::env::var_os("SETI_PROFIL").is_some();
+    let t_ph1 = std::time::Instant::now();
     // phase 1 : bruit par dérive
-    let parts: Vec<Vec<Vec<f32>>> = echantillon
+    let parts: Vec<(usize, Vec<Vec<f32>>)> = echantillon
         .par_iter()
         .map_init(nouveaux, |(cur, next), &ti| {
             calcule(ti, cur, next);
             let largeur = tuile.min(valid_n - ti * tuile);
-            (0..nt).map(|j| cur[j * w..j * w + largeur].to_vec()).collect()
+            (seg_de(ti), (0..nt).map(|j| cur[j * w..j * w + largeur].to_vec()).collect())
         })
         .collect();
-    let (med, mad) = bruit_commun(parts.iter().flat_map(|p| p.iter().map(|l| l.as_slice())));
+    let stats: Vec<(f32, f64)> = (0..nseg)
+        .into_par_iter()
+        .map(|s| bruit_commun(parts.iter().filter(|(sg, _)| *sg == s).flat_map(|(_, p)| p.iter().map(|l| l.as_slice()))))
+        .collect();
     drop(parts);
-    let seuil = (med as f64 + snr_min * mad) as f32;
+    let seuils: Vec<f32> = stats.iter().map(|&(med, mad)| (med as f64 + snr_min * mad) as f32).collect();
 
+    if profil { eprintln!("  [profil] phase 1 (bruit) : {:?}", t_ph1.elapsed()); }
+    let t_ph2 = std::time::Instant::now();
     // phase 2 : toutes les tuiles, seuillage
     let cands: Vec<Hit> = (0..ntuiles)
         .into_par_iter()
         .map_init(nouveaux, |(cur, next), ti| {
             calcule(ti, cur, next);
             let largeur = tuile.min(valid_n - ti * tuile);
-            let mut out = Vec::new();
+            // Pour chaque canal, seule la meilleure dérive compte : toute autre dérive du même
+            // canal serait de toute façon écartée par l'élagage (même canal = dans la fenêtre).
+            // Cela borne le nombre de candidats à un par canal, même sur des données pleines de RFI.
+            let mut meilleur = vec![f32::NEG_INFINITY; largeur];
+            let mut derive = vec![0u16; largeur];
             for j in 0..nt {
                 let ligne = &cur[j * w..j * w + largeur];
-                for (c, &v) in ligne.iter().enumerate() {
-                    if v >= seuil {
-                        out.push(Hit { drift: j, channel: ti * tuile + c, snr: (v as f64 - med as f64) / mad });
+                for ((m, d), &v) in meilleur.iter_mut().zip(derive.iter_mut()).zip(ligne) {
+                    if v > *m {
+                        *m = v;
+                        *d = j as u16;
                     }
+                }
+            }
+            let mut out = Vec::new();
+            let (med, mad) = stats[seg_de(ti)];
+            let seuil = seuils[seg_de(ti)];
+            for (c, (&v, &d)) in meilleur.iter().zip(&derive).enumerate() {
+                if v >= seuil {
+                    out.push(Hit { drift: d as usize, channel: ti * tuile + c, snr: (v as f64 - med as f64) / mad });
                 }
             }
             out
         })
         .flatten()
         .collect();
-    elague(cands, fenetre)
+    if profil { eprintln!("  [profil] phase 2 (tuiles + seuil) : {:?}, {} candidats avant élagage", t_ph2.elapsed(), cands.len()); }
+    let t_el = std::time::Instant::now();
+    let r = elague(cands, fenetre);
+    if profil { eprintln!("  [profil] élagage : {:?} -> {} gardés", t_el.elapsed(), r.len()); }
+    r
 }
 
 #[cfg(test)]
@@ -410,7 +455,7 @@ mod tests {
         for b in [0usize, 2] {
             let ancien = find_hits(&taylor(&m.sheared(b)), nt, n, 8.0, 40);
             for tuile in [256usize, 1000, 4096] {
-                let nouveau = search_block(&m, b, 8.0, 40, tuile);
+                let nouveau = search_block(&m, b, 8.0, 40, tuile, usize::MAX);
                 let cle = |h: &Vec<Hit>| h.iter().map(|x| (x.drift, x.channel)).collect::<Vec<_>>();
                 assert_eq!(cle(&ancien), cle(&nouveau), "b={b} tuile={tuile}");
                 for (x, y) in ancien.iter().zip(&nouveau) {

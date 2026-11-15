@@ -37,7 +37,10 @@ puissance de 2. Les autres cas sont refusés avec un message d'erreur (pas gér�
 4. Dérives négatives : même calcul sur l'axe des canaux inversé.
 5. **Calcul par tuiles** de 2 048 canaux qui tiennent dans le cache : cisaillement, arbre et
    seuillage sont fusionnés, la matrice n'est lue qu'une fois. Parallélisation avec `rayon`.
-6. Bruit : médiane et MAD communs à toutes les dérives, estimés sur ~32 tuiles. Élagage : on ne
+6. Bruit : médiane et MAD communs à toutes les dérives, estimés sur ~32 tuiles **par canal grossier**
+   (2^20 canaux fins : la réponse de l'instrument varie beaucoup sur une bande large ; une seule
+   estimation globale donnait des millions de faux candidats sur un fichier GBT de 66 M canaux).
+   Un pic DC est supprimé au centre de chaque canal grossier. Élagage : on ne
    garde que le candidat le plus fort dans une fenêtre de 2 × (dérive max en canaux), comme le
    `tophitsearch` de turboSETI. Le canal central (pic DC de la FFT) est remplacé par la médiane de
    ses voisins.
@@ -49,7 +52,14 @@ puissance de 2. Les autres cas sont refusés avec un message d'erreur (pas gér�
 | Voyager 1, 64 Mio (16 pas × 1 048 576 canaux), ±1 Hz/s | 0,24 s | 5,4 s (dont 2,6 s de démarrage Python) |
 | Synthétique, 256 Mio (64 pas × 1 048 576 canaux), ±1 Hz/s | 1,3 s | 11,7 s (idem) |
 
-Sur Voyager, les 3 candidats (porteuse à 8419,297028 MHz, −0,3776 Hz/s, canal 747 929, et deux
+Fichier GBT réel plus gros (`voyager_f1032192_t300_v2.fil`, 504 Mio, 66 060 288 canaux × 2 pas de
+temps, VOYAGER1, 2016) : analyse complète en 3,5 s, 22 candidats, dont la porteuse de Voyager
+(8420,2164 MHz, −0,107 Hz/s) et ses deux bandes latérales à ±22,6 kHz ; la plupart des autres sont
+à dérive nulle (raies fixes ou RFI), non vérifiés un par un. turboSETI **n'a pas pu être comparé**
+sur ce fichier : blimpy le rejette (« HDF5 Time-dimension data corruption », il lit le 3e pas de
+temps et le fichier n'en a que 2).
+
+Sur Voyager (16 pas), les 3 candidats (porteuse à 8419,297028 MHz, −0,3776 Hz/s, canal 747 929, et deux
 bandes latérales à ±22,66 kHz, −0,398 Hz/s) sont **identiques à ceux de turboSETI** en fréquence,
 canal et dérive. Sur le fichier synthétique, les 2 signaux injectés sont retrouvés aux bons canaux,
 avec les mêmes dérives que turboSETI.
@@ -60,8 +70,10 @@ avec les mêmes dérives que turboSETI.
 - RA, DEC, SEFD et numéro de canal grossier ne sont pas lus : écrits `N/A` / 0 dans le `.dat`.
 - Seuls `float32` et un nombre de pas de temps en puissance de 2 sont gérés ; une seule polarisation
   (la première) ; pas de HDF5 (`.h5`).
-- Les gros volumes n'ont pas été testés : fichiers de 64 et 256 Mio seulement, le second est
-  synthétique. Aucun test sur des fichiers Breakthrough Listen de plusieurs Gio.
+- Gros volumes : testé jusqu'à 504 Mio (un seul vrai fichier de cette taille, 2 pas de temps) et
+  256 Mio synthétiques. Aucun test sur des fichiers Breakthrough Listen de plusieurs Gio ni sur des
+  fichiers à beaucoup de pas de temps ET beaucoup de canaux.
+- La taille de canal grossier (2^20) est codée en dur (convention GBT/GUPPI).
 - Pas de GPU (turboSETI en propose un, non testé ici).
 - Les effets de bord (les `nt` derniers canaux) sont ignorés.
 
