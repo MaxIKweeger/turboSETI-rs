@@ -63,7 +63,13 @@ pub fn resume(fb: &Filterbank, p: &Params) -> Resume {
     Resume {
         df_hz,
         pas_derive_hz_s: df_hz / span,
-        blocs_par_sens: max_ch.div_ceil(nt - 1).max(1),
+        // Nombre de blocs de dérive par sens. turboSETI : floor(dérive_max / (résolution x nt)) + 1 (il s'arrête donc
+        // un peu en deçà de la dérive demandée) ; mode normal : on couvre au moins la dérive demandée.
+        blocs_par_sens: if p.mode == Mode::TurboSeti {
+            ((p.max_drift_hz_s * span / df_hz / nt as f64).floor() as usize + 1).max(1)
+        } else {
+            max_ch.div_ceil(nt - 1).max(1)
+        },
         duree_obs_s: nt as f64 * fb.header.tsamp,
     }
 }
