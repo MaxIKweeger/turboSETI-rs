@@ -138,7 +138,7 @@ impl Filterbank {
         self.nt_max.map_or(nt, |m| m.min(nt))
     }
 
-    /// `true` si plusieurs lectures peuvent se faire en parallèle depuis des fils différents.
+        /// `true` si plusieurs lectures peuvent se faire en parallèle depuis des fils différents.
     /// Les fichiers HDF5 sont lus l'un après l'autre : la bibliothèque parallélise elle-même la
     /// décompression, et des lectures imbriquées dans une région parallèle risquent de s'interbloquer.
     pub fn lectures_paralleles(&self) -> bool {
@@ -223,5 +223,43 @@ impl Filterbank {
     /// Fréquence (MHz) du canal `i`.
     pub fn freq_mhz(&self, i: usize) -> f64 {
         self.header.fch1 + self.header.foff * i as f64
+    }
+}
+
+/// Largeur (en canaux fins) d'un canal grossier de l'instrument, d'après la bande totale : les produits
+/// Breakthrough Listen/GBT découpent la bande en canaux grossiers de 2,9296875 MHz (187,5 MHz / 64). Si le
+/// fichier n'a pas cette structure (bande trop étroite, nombre de canaux non divisible), le fichier entier est
+/// traité comme un seul canal grossier.
+pub fn canal_grossier_pour(nchans: usize, foff_mhz: f64) -> usize {
+    const LARGEUR_MHZ: f64 = 2.9296875;
+    let n = (nchans as f64 * foff_mhz.abs() / LARGEUR_MHZ).round() as usize;
+    // un canal grossier a au moins 65 536 canaux fins dans les produits à haute résolution ; en dessous (produits
+    // à canaux larges, comme les fichiers 8 bits de 366 kHz) il n'y a pas de structure exploitable
+    if n >= 1 && nchans % n == 0 && nchans / n >= 65_536 { nchans / n } else { nchans }
+}
+
+impl Filterbank {
+    /// Canaux fins par canal grossier (voir `canal_grossier_pour`).
+    pub fn canal_grossier(&self) -> usize {
+        canal_grossier_pour(self.nchans(), self.header.foff)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::canal_grossier_pour;
+
+    #[test]
+    fn canal_grossier_des_fichiers_reels() {
+        // Voyager (1 canal grossier de 2^20), fichier GBT de 4 Gio (64 canaux de 2^20), fichier de 504 Mio
+        // (64 canaux de 1 032 192, produit « f1032192 »), étoile HIP56445 (308 canaux de 1 033 216)
+        assert_eq!(canal_grossier_pour(1_048_576, -2.7939677238464355e-6), 1_048_576);
+        assert_eq!(canal_grossier_pour(67_108_864, -2.7939677238464355e-6), 1_048_576);
+        assert_eq!(canal_grossier_pour(66_060_288, -2.838316417875744e-6), 1_032_192);
+        assert_eq!(canal_grossier_pour(318_230_528, -2.835503418452676e-6), 1_033_216);
+        // fichier sans structure : bande trop étroite -> un seul canal grossier
+        assert_eq!(canal_grossier_pour(131_072, -2.79e-6), 131_072);
+        // produit à canaux larges (FRB 8 bits, 366 kHz) : pas de structure en canaux grossiers
+        assert_eq!(canal_grossier_pour(14_848, -0.3662109375), 14_848);
     }
 }

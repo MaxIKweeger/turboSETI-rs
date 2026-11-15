@@ -18,9 +18,6 @@
 use crate::filterbank::Filterbank;
 use rayon::prelude::*;
 
-/// Taille (en canaux fins) d'un canal grossier pour les produits GBT/GUPPI : 2^20.
-pub const COARSE: usize = 1 << 20;
-
 /// Traitement du pic central (DC) de chaque canal grossier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dc {
@@ -68,7 +65,7 @@ impl Matrix {
             if dc_mode != Dc::Aucun {
                 // Un pic DC au centre de chaque canal grossier (2^20 canaux fins pour les produits
                 // GBT/GUPPI ; un seul pic au milieu si la taille n'est pas un multiple).
-                let coarse = if nch % COARSE == 0 { COARSE } else { nch };
+                let coarse = fb.canal_grossier();
                 for dc in (coarse / 2..nch).step_by(coarse) {
                     if dc < f0 || dc >= f0 + nf {
                         continue;

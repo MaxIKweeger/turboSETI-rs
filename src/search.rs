@@ -1,7 +1,7 @@
 //! Recherche complète de signaux à bande étroite dans un fichier filterbank.
 
 use crate::dat::Candidat;
-use crate::dedoppler::{search_block_brut_bruit, stats_turboseti, Dc, Hit, Matrix, COARSE, TUILE};
+use crate::dedoppler::{search_block_brut_bruit, stats_turboseti, Dc, Hit, Matrix, TUILE};
 use std::collections::VecDeque;
 use crate::filterbank::Filterbank;
 
@@ -106,7 +106,11 @@ pub fn search(fb: &Filterbank, p: &Params) -> Result<Vec<Candidat>, String> {
     // Fenêtre d'élagage comme turboSETI (tophitsearch) : 2 x dérive max en canaux.
     let fenetre = 2 * max_ch;
     // Bruit estimé par canal grossier (2^20 canaux fins) si le fichier en contient plusieurs.
-    let segment = if fb.nchans() % COARSE == 0 { COARSE / p.fscrunch } else { usize::MAX };
+    let coarse = fb.canal_grossier();
+    let segment = if coarse % p.fscrunch == 0 && coarse < fb.nchans() { coarse / p.fscrunch } else { usize::MAX };
+    // Largeur de tuile : la plus grande puissance de 2 (<= 2048) qui divise exactement le segment, pour que les
+    // tuiles ne chevauchent jamais deux canaux grossiers.
+    let tuile = if segment == usize::MAX { TUILE } else { [2048usize, 1024, 512, 256, 128, 64].into_iter().find(|t| segment % t == 0).unwrap_or(64) };
     let blocs = r.blocs_par_sens;
 
     // Transforme un candidat brut (domaine de recherche) en candidat du fichier.
@@ -152,11 +156,24 @@ pub fn search(fb: &Filterbank, p: &Params) -> Result<Vec<Candidat>, String> {
             if std::env::var_os("SETI_PROFIL").is_some() {
                 eprintln!("  [profil] initialisation GPU (contexte, NVRTC, transfert matrice) : {:?}", t_init.elapsed());
             }
+            // Mode par morceaux (matrice plus grande que la mémoire du GPU) : on parcourt les morceaux en boucle
+            // extérieure (alignés sur des canaux grossiers) et les blocs de dérive à l'intérieur, pour ne lire et
+            // envoyer chaque morceau qu'une fois par sens au lieu d'une fois par bloc.
+            let valid_n = n_total.saturating_sub(nt);
+            let aligne = segment != usize::MAX && gpu.morceau() >= segment;
+            let plages: Vec<Option<(usize, usize)>> = if gpu.est_resident() || !aligne {
+                vec![None]
+            } else {
+                let pas = gpu.morceau() / segment * segment;
+                (0..valid_n).step_by(pas).map(|c0| Some((c0, (c0 + pas).min(valid_n)))).collect()
+            };
             for inverse in sens_ordre {
                 let ext = bruit_domaine(inverse);
-                for b in 0..blocs {
-                    for hit in gpu.search_block(b, inverse, p.snr_min, fenetre, TUILE, segment, ext.as_deref(), compat)? {
-                        cands.push(convertit(&hit, b, inverse));
+                for plage in &plages {
+                    for b in 0..blocs {
+                        for hit in gpu.search_block(b, inverse, p.snr_min, fenetre, tuile, segment, ext.as_deref(), compat, *plage)? {
+                            cands.push(convertit(&hit, b, inverse));
+                        }
                     }
                 }
             }
@@ -189,7 +206,7 @@ pub fn search(fb: &Filterbank, p: &Params) -> Result<Vec<Candidat>, String> {
                 });
                 for b in 0..blocs {
                     let jmin = if compat && b == 0 { 1 } else { 0 }; // turboSETI exclut la dérive nulle
-                    for mut hit in search_block_brut_bruit(&w, b, p.snr_min, TUILE, segment, ext.as_deref(), jmin) {
+                    for mut hit in search_block_brut_bruit(&w, b, p.snr_min, tuile, segment, ext.as_deref(), jmin) {
                         if c1 < n_total && hit.channel >= c1 - c0 {
                             continue; // appartient à la fenêtre suivante
                         }
@@ -202,7 +219,7 @@ pub fn search(fb: &Filterbank, p: &Params) -> Result<Vec<Candidat>, String> {
         }
     }
     // Élagage final (voir `domination`) ; en mode turboSETI la fenêtre ne dépasse pas le canal grossier.
-    let segment_fin = if compat && fb.nchans() % COARSE == 0 { Some(COARSE) } else { None };
+    let segment_fin = if compat && segment != usize::MAX { Some(coarse) } else { None };
     Ok(domination(cands, fenetre * p.fscrunch, segment_fin))
 }
 

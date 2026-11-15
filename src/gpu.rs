@@ -190,6 +190,10 @@ pub struct Gpu<'a> {
     /// Matrice d'entrée (entière en mode résident, morceau courant sinon).
     m: CudaSlice<f32>,
     resident: bool,
+    /// Nombre de blocs de dérive par sens (dimensionne le recouvrement d'un morceau).
+    blocs: usize,
+    /// Morceau actuellement sur le GPU : (c0, c1, inverse).
+    cache: Option<(usize, usize, bool)>,
     /// Largeur d'un morceau de colonnes de sortie (multiple de TUILE) ; sans objet en mode résident.
     morceau: usize,
     /// Tampons de l'arbre étagé (absents sur le chemin fusionné).
@@ -256,7 +260,8 @@ impl<'a> Gpu<'a> {
         let morceau = if resident {
             n
         } else {
-            let budget = libre.saturating_sub(reserve);
+            // 80 % de la mémoire libre moins la réserve : le contexte CUDA et d'autres tampons en consomment aussi
+            let budget = (libre / 5 * 4).saturating_sub(reserve);
             let cols = budget / (nmat * nt * 4);
             let auto = (cols.saturating_sub(ext_max + nt) / TUILE) * TUILE;
             let voulu = force.map(|c| c.div_ceil(TUILE).max(1) * TUILE).unwrap_or(auto);
@@ -314,6 +319,8 @@ impl<'a> Gpu<'a> {
             dc,
             m,
             resident,
+            blocs,
+            cache: None,
             morceau,
             a,
             b,
@@ -326,6 +333,16 @@ impl<'a> Gpu<'a> {
         })
     }
 
+    /// `true` si la matrice entière est sur le GPU.
+    pub fn est_resident(&self) -> bool {
+        self.resident
+    }
+
+    /// Largeur (colonnes) des morceaux en mode par morceaux.
+    pub fn morceau(&self) -> usize {
+        self.morceau
+    }
+
     /// Prépare l'entrée pour les colonnes de sortie `c0..c1` (bloc `b`, sens `inverse`) :
     /// renvoie (stride, lo, src_hi). En mode par morceaux, envoie le morceau sur le GPU.
     fn charge(&mut self, c0: usize, c1: usize, b: usize, inverse: bool) -> Result<(u64, u64, u64), String> {
@@ -333,12 +350,25 @@ impl<'a> Gpu<'a> {
         if self.resident {
             return Ok((n as u64, 0, n as u64));
         }
-        let src_hi = (c1 + nt + b * (nt - 1)).min(n); // colonnes sources utiles : c0 .. src_hi
-        let (lo, hi) = if inverse { (n - src_hi, n - c0) } else { (c0, src_hi) };
+        // Le morceau envoyé couvre le plus grand bloc de dérive : il sert à tous les blocs `b` tant que (c0, c1, sens)
+        // ne change pas, ce qui évite de relire le fichier pour chaque bloc.
+        let src_hi_b = (c1 + nt + b * (nt - 1)).min(n); // colonnes sources utiles pour ce bloc : c0 .. src_hi_b
+        let src_hi_max = (c1 + nt + self.blocs.saturating_sub(1) * (nt - 1)).min(n);
+        let (lo, hi) = if inverse { (n - src_hi_max, n - c0) } else { (c0, src_hi_max) };
         let w = hi - lo;
-        let fenetre = Matrix::load_range(self.fb, self.fscrunch, self.dc, lo, w, false);
-        self.m = self.stream.clone_htod(&fenetre.data).map_err(e)?;
-        Ok((w as u64, lo as u64, src_hi as u64))
+        if self.cache != Some((c0, c1, inverse)) {
+            let t_l = std::time::Instant::now();
+            let fenetre = Matrix::load_range(self.fb, self.fscrunch, self.dc, lo, w, false);
+            let t_lu = t_l.elapsed();
+            // libérer l'ancien morceau AVANT d'allouer le nouveau (sinon les deux coexistent : mémoire GPU doublée)
+            self.m = self.stream.alloc_zeros::<f32>(1).map_err(e)?;
+            self.m = self.stream.clone_htod(&fenetre.data).map_err(e)?;
+            if std::env::var_os("SETI_PROFIL").is_some() {
+                eprintln!("  [gpu] morceau {c0}..{c1} (sens inversé : {inverse}) : lecture {t_lu:?}, envoi au GPU {:?} en tout {:?}", t_l.elapsed() - t_lu, t_l.elapsed());
+            }
+            self.cache = Some((c0, c1, inverse));
+        }
+        Ok((w as u64, lo as u64, src_hi_b as u64))
     }
 
     /// Chemin étagé : calcule l'arbre complet des colonnes de sortie `c0..c0+nloc` dans `self.a`.
@@ -378,11 +408,9 @@ impl<'a> Gpu<'a> {
         segment: usize,
         bruit_ext: Option<&[(f32, f64)]>,
         exclure_zero: bool,
+        plage: Option<(usize, usize)>,
     ) -> Result<Vec<Hit>, String> {
         let (nt, n) = (self.nt, self.n);
-        if tuile != TUILE {
-            return Err("le moteur GPU exige la largeur de tuile par défaut".into());
-        }
         let valid_n = n.saturating_sub(nt);
         let ntuiles = valid_n.div_ceil(tuile);
         if ntuiles == 0 {
@@ -398,8 +426,16 @@ impl<'a> Gpu<'a> {
 
         // morceaux de colonnes de sortie
         let pas_morceau = if self.resident { valid_n } else { self.morceau };
-        let morceaux: Vec<(usize, usize)> =
-            (0..valid_n).step_by(pas_morceau).map(|c0| (c0, (c0 + pas_morceau).min(valid_n))).collect();
+        let morceaux: Vec<(usize, usize)> = match plage {
+            // plage imposée par l'appelant (alignée sur des segments : le bruit de chaque segment se calcule alors
+            // entièrement dans la plage, comme sur le CPU)
+            Some((r0, r1)) => {
+                let sc = seg_tuiles * tuile;
+                assert!(r0 % sc == 0 && (r1 % sc == 0 || r1 >= valid_n), "plage non alignée sur les segments");
+                vec![(r0, r1.min(valid_n))]
+            }
+            None => (0..valid_n).step_by(pas_morceau).map(|c0| (c0, (c0 + pas_morceau).min(valid_n))).collect(),
+        };
 
         let stats: Vec<(f32, f64)> = if let Some(e) = bruit_ext {
             assert!(e.len() >= nseg, "bruit imposé : {} segments fournis, {nseg} nécessaires", e.len());
@@ -411,6 +447,9 @@ impl<'a> Gpu<'a> {
                 let (d, z) = (sg * seg_tuiles, ((sg + 1) * seg_tuiles).min(ntuiles));
                 let pas = ((z - d) / 32).max(1);
                 echantillon.extend((d..z).step_by(pas));
+            }
+            if let Some((r0, r1)) = plage {
+                echantillon.retain(|&ti| ti * tuile >= r0 && ti * tuile < r1);
             }
             let largeur = |ti: usize| tuile.min(valid_n - ti * tuile);
             let mut total_seg = vec![0usize; nseg];
@@ -483,6 +522,9 @@ impl<'a> Gpu<'a> {
             let st: Vec<(f32, f64)> = (0..nseg)
                 .into_par_iter()
                 .map(|sg| {
+                    if !(0..k).any(|i| echantillon[i] / seg_tuiles == sg) {
+                        return (0.0, 1.0); // segment hors de la plage : inutilisé
+                    }
                     let lignes = (0..k).filter(|&i| echantillon[i] / seg_tuiles == sg).flat_map(|i| {
                         let (o, c) = (offs[i] as usize, cnt[i] as usize);
                         let ech = &ech;
