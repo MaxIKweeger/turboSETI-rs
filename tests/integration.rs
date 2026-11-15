@@ -189,3 +189,21 @@ fn hdf5_sans_la_fonctionnalite_donne_une_erreur_claire() {
     let e = Filterbank::open("data/n_importe_quoi.h5").err().expect("doit échouer");
     assert!(e.to_string().contains("--features hdf5"), "{e}");
 }
+
+/// Chemin GPU « étagé » (plus de 64 pas de temps, pas de noyau fusionné) : mêmes résultats que le CPU.
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_etage_identique_au_cpu() {
+    let path = fabrique("gpu128.fil", 128, 1 << 15, &[(8_000, 1.5, 4.0), (20_000, -0.4, 4.0)]);
+    let fb = Filterbank::open(&path).unwrap();
+    let p = Params { snr_min: 12.0, max_drift_hz_s: 0.5, ..Params::default() };
+    let cpu = search(&fb, &p).unwrap();
+    let gpu = search(&fb, &Params { gpu: true, ..p }).unwrap();
+    assert!(cpu.len() >= 2, "{cpu:?}");
+    assert_eq!(cpu.len(), gpu.len());
+    for (a, b) in cpu.iter().zip(&gpu) {
+        assert_eq!(a.index, b.index);
+        assert!((a.drift_hz_s - b.drift_hz_s).abs() < 1e-9);
+        assert!((a.snr - b.snr).abs() < 1e-6 * a.snr.abs().max(1.0));
+    }
+}

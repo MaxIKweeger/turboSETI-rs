@@ -78,22 +78,30 @@ cargo build --release --features gpu
 target/release/seti <fichier.fil> --gpu
 ```
 
-Moteur CUDA (crate `cudarc`, noyaux compilés à l'exécution avec NVRTC ; testé avec CUDA Toolkit 13.3
-et une RTX 4070 Ti). Mêmes étapes que le CPU ; **résultats identiques** au CPU (mêmes candidats, canaux,
-dérives et SNR) sur les 3 fichiers de test, et un test automatique (`gpu_identique_au_cpu`).
+Moteur CUDA (crate `cudarc`, noyaux compilés à l'exécution avec NVRTC et mis en cache dans le dossier
+temporaire ; testé avec CUDA Toolkit 13.3 et une RTX 4070 Ti). **Résultats identiques** au CPU (mêmes
+candidats, canaux, dérives et SNR) sur les 3 fichiers de test, et un test automatique
+(`gpu_identique_au_cpu`).
 
-Mesures (analyse complète, initialisation GPU de ~0,2 s comprise) :
+Deux chemins :
+- **fusionné** (jusqu'à 64 pas de temps) : un seul noyau charge une tuile de colonnes en mémoire
+  partagée, y fait cisaillement + tous les étages de l'arbre, puis échantillonne le bruit (phase 1) ou
+  seuille (phase 2). Aucune matrice intermédiaire : seule la matrice d'entrée occupe la mémoire GPU.
+- **étagé** (plus de 64 pas de temps) : un noyau par étage en mémoire globale, 3 matrices en mémoire GPU.
+
+Mesures (analyse complète, initialisation GPU de 0,12 à 0,19 s comprise, 3 exécutions) :
 
 | Fichier | CPU | GPU |
 |---|---|---|
-| Voyager, 64 Mio (16 pas) | 0,20 s | 0,25 s |
-| Synthétique, 256 Mio (64 pas) | 1,14 s | 0,48 s |
-| Réel GBT, 504 Mio (66 M canaux, 2 pas) | 3,45 s | 2,12 s |
+| Voyager, 64 Mio (16 pas) | 0,20 s | 0,19 s |
+| Synthétique, 256 Mio (64 pas) | 1,15 s | 0,35 s |
+| Réel GBT, 504 Mio (66 M canaux, 2 pas) | 3,45 s | 1,45 s |
 
-Le gain est modeste : sur ces fichiers le temps est dominé par l'initialisation, les transferts et
-l'estimation du bruit côté CPU. Limites : les 3 matrices (entrée + 2 tampons) doivent tenir dans la
-mémoire du GPU (pas de découpage), arbre en mémoire globale (non fusionné en mémoire partagée),
-au plus 8 Mi candidats par bloc.
+Le temps GPU est maintenant dominé par l'initialisation (contexte CUDA) et par l'estimation du bruit
+côté CPU (~7 ms par passe sur le fichier de 504 Mio). Limites : la matrice d'entrée doit tenir dans la
+mémoire du GPU (pas de découpage ; 3 matrices au-delà de 64 pas de temps), au plus 8 Mi candidats par bloc.
+Les deux chemins ont un test automatique GPU = CPU (`gpu_identique_au_cpu` : 16 pas, fusionné ;
+`gpu_etage_identique_au_cpu` : 128 pas, étagé). Le chemin étagé n'a pas été chronométré sur de gros fichiers.
 
 ## Écarts avec turboSETI et limites
 

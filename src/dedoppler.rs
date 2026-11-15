@@ -186,8 +186,18 @@ pub fn find_hits(sums: &[f32], nt: usize, n: usize, snr_min: f64, fenetre: usize
 pub(crate) fn bruit_commun<'a>(lignes: impl Iterator<Item = &'a [f32]>) -> (f32, f64) {
     let lignes: Vec<&[f32]> = lignes.collect();
     let total: usize = lignes.iter().map(|l| l.len()).sum();
-    let pas = (total / 65536).max(1);
-    let mut v: Vec<f32> = lignes.iter().flat_map(|l| l.iter().step_by(pas).copied()).collect();
+    bruit_commun_pas(lignes.into_iter(), pas_echantillon(total))
+}
+
+/// Pas du sous-échantillonnage régulier pour `total` valeurs (cible : ~65 536 valeurs).
+pub(crate) fn pas_echantillon(total: usize) -> usize {
+    (total / 65536).max(1)
+}
+
+/// Comme `bruit_commun`, avec un pas de sous-échantillonnage imposé (1 = toutes les valeurs, pour
+/// des lignes déjà sous-échantillonnées, par exemple par le GPU).
+pub(crate) fn bruit_commun_pas<'a>(lignes: impl Iterator<Item = &'a [f32]>, pas: usize) -> (f32, f64) {
+    let mut v: Vec<f32> = lignes.flat_map(|l| l.iter().step_by(pas).copied()).collect();
     let med = median_in_place(&mut v);
     let mut dev: Vec<f32> = v.iter().map(|x| (x - med).abs()).collect();
     let mad = (median_in_place(&mut dev) as f64 * 1.4826).max(f64::MIN_POSITIVE);
