@@ -50,12 +50,13 @@ ou `--tronquer`). Une seule polarisation est analysée à la fois (`--pol`).
 5. **Calcul par tuiles** de 2 048 canaux qui tiennent dans le cache : cisaillement, arbre et
    seuillage sont fusionnés, la matrice n'est lue qu'une fois. Parallélisation avec `rayon`.
 6. Bruit : médiane et MAD communs à toutes les dérives, estimés sur ~32 tuiles **par canal grossier**
-   (2^20 canaux fins : la réponse de l'instrument varie beaucoup sur une bande large ; une seule
-   estimation globale donnait des millions de faux candidats sur un fichier GBT de 66 M canaux).
-   Un pic DC est supprimé au centre de chaque canal grossier. Élagage : on ne
-   garde que le candidat le plus fort dans une fenêtre de 2 × (dérive max en canaux), comme le
-   `tophitsearch` de turboSETI. Le canal central (pic DC de la FFT) est remplacé par la médiane de
-   ses voisins.
+   (la réponse de l'instrument varie beaucoup sur une bande large ; une seule estimation globale donnait
+   des millions de faux candidats sur un fichier GBT de 66 M canaux). La largeur d'un canal grossier est
+   **déduite de l'en-tête** : `nchans / round(bande / 2,9296875 MHz)` (2^20 canaux pour la plupart des fichiers
+   GBT à 2,79 Hz, mais 1 032 192 ou 1 033 216 pour d'autres produits ; sans structure exploitable, le fichier
+   entier est un seul canal). Le pic DC de chaque canal grossier est remplacé par la médiane de ses 64 voisins.
+7. Élagage comme le `tophitsearch` de turboSETI : une détection est écartée si, à moins de 2 × (dérive max en
+   canaux), une autre a un SNR strictement supérieur.
 
 ## Résultats mesurés (Windows, CPU, 3 exécutions, processus entier)
 
@@ -78,12 +79,11 @@ avec les mêmes dérives que turboSETI.
 
 ## Mémoire et gros fichiers
 
-Sur le CPU, un fichier dont le nombre de canaux est un multiple de 2^20 (structure en canaux grossiers
-GBT/GUPPI) est traité par fenêtres d'environ 1 Gio de données (au moins 1 canal grossier, + recouvrement
+Sur le CPU, un fichier à structure en canaux grossiers (voir ci-dessus) est traité par fenêtres d'environ 1 Gio de données (au moins 1 canal grossier, + recouvrement
 pour le cisaillement et l'arbre), puis les candidats bruts sont regroupés et élagués globalement : **résultats identiques** à un
 traitement en une seule fois (test `fenetres_identiques_a_un_seul_bloc`, avec des signaux qui traversent
 les frontières, et comparaison sur le fichier de 4 Gio). `SETI_CANAUX_GROSSIERS=<n>` change la taille des
-fenêtres. Sans cette structure (nombre de canaux non multiple de 2^20), le fichier est traité en une
+fenêtres. Sans cette structure, le fichier est traité en une
 fois : la mémoire est alors proportionnelle à la taille du fichier. Le GPU lit la matrice par
 fenêtres directement depuis le fichier et l'envoie sur la carte (pas de copie complète sur le CPU).
 Les fichiers HDF5 sont lus ligne par ligne (la décompression est parallélisée par la bibliothèque) :
@@ -161,6 +161,27 @@ le dernier ne diffère que d'un pas de dérive sur une égalité exacte de SNR a
 le même élagage (détection écartée si un voisin plus fort existe) : sur le fichier de 4 Gio il garde 45
 candidats, tous inclus dans les 64 de l'ancien élagage glouton.
 
+Le mode compatible utilise aussi le même nombre de blocs de dérive que turboSETI : `floor(dérive / (résolution ×
+pas de temps)) + 1` par sens, donc un peu moins que la dérive demandée (0,946 Hz/s pour `-M 1` sur HIP56445,
+contre 1,10 Hz/s avec l'arrondi vers le haut du mode normal). C'était la cause principale d'écarts de nombre
+de candidats avec turboSETI.
+
+### Vraie étoile : HIP56445 (Breakthrough Listen, GBT, bande L, 14,2 Gio en HDF5)
+
+16 pas de temps × 318 230 528 canaux (308 canaux grossiers de 1 033 216 canaux), `-M 1 -s 25`, une exécution
+de chaque, temps du processus entier (démarrage de Python compris pour turboSETI) :
+
+| ms | Rust (mode compatible) | Python (turboSETI 2.3.2) | Différence |
+|---|---|---|---|
+| CPU | 69 179 | 1 291 500 | 1 222 321 |
+| GPU | 58 669 | 1 187 100 | 1 128 431 |
+
+En mode normal : CPU 57 011 ms, GPU 39 319 ms, 23 721 candidats (identiques CPU/GPU). En mode compatible :
+12 285 candidats (CPU = GPU) contre 12 281 pour turboSETI (CPU = GPU) ; **les 12 281 de turboSETI sont tous
+retrouvés** à l'identique (fréquence, dérive, SNR à 0,2 %), nous en avons 4 de plus (cause probable, non
+vérifiée : les bords des canaux grossiers). La grande majorité de ces candidats sont des interférences
+(raies fixes, bande L) : aucune interprétation astronomique n'est faite ici.
+
 ## Écarts avec turboSETI et limites
 
 - En mode par défaut, les valeurs de **SNR** ne sont pas comparables à celles de turboSETI (estimation du bruit
@@ -172,14 +193,15 @@ candidats, tous inclus dans les 64 de l'ancien élagage glouton.
   souvent des canaux très larges (ex. 366 kHz pour les fichiers FRB 121102) : ils ne conviennent pas à une
   recherche de signaux étroits. Validation 8 bits : un extrait réel de 116 Mio (8192 pas × 14 848 canaux) donne les
   mêmes candidats que les mêmes valeurs en float32, en `.fil` et en `.h5`.
-- HDF5 : validé sur 4 fichiers (le `.h5` d'origine Breakthrough Listen de Voyager et 3 fichiers
-  convertis par blimpy) avec résultats identiques au `.fil` ; chaque ligne temporelle est lue puis
+- HDF5 : validé sur 5 fichiers dont le `.h5` d'origine Breakthrough Listen de Voyager et celui de l'étoile
+  HIP56445 (14,2 Gio) ; résultats identiques au `.fil` sur les fichiers convertis ; chaque ligne temporelle est lue puis
   décompressée, le fichier n'est pas utilisé « en place ». Non testé : autres filtres, fichiers
   HDF5 corrompus, fichiers HDF5 à plusieurs polarisations.
-- Gros volumes : testé jusqu'à 504 Mio (un seul vrai fichier de cette taille, 2 pas de temps) et
-  256 Mio synthétiques. Aucun test sur des fichiers Breakthrough Listen de plusieurs Gio ni sur des
-  fichiers à beaucoup de pas de temps ET beaucoup de canaux.
-- La taille de canal grossier (2^20) est codée en dur (convention GBT/GUPPI).
+- Gros volumes : testé sur des vrais fichiers GBT de 504 Mio, 4 Gio et 14,2 Gio (HDF5, 20 Go une fois
+  décompressé) ; les fichiers réels testés ont 2 ou 16 pas de temps (aucun avec beaucoup de pas de temps ET
+  beaucoup de canaux).
+- La structure en canaux grossiers suppose des canaux de 2,9296875 MHz (convention GBT/Breakthrough Listen) ;
+  pour d'autres instruments le fichier est traité comme un seul canal grossier.
 - Les effets de bord (les `nt` derniers canaux) sont ignorés.
 
 ## Tests
@@ -192,5 +214,8 @@ cargo test --release
   et tous les canaux, équivalence recherche par tuiles / recherche globale, format `.dat`.
 - Intégration (`tests/integration.rs`) : fichiers `.fil` fabriqués avec signaux injectés (dérives
   opposées, dérive > 1 canal/pas, bruit seul sans faux positif, signaux proches fusionnés, fichiers
-  invalides refusés) et le vrai fichier Voyager s'il est présent dans `data/voyager.fil`
-  (non versionné ; ignoré sinon).
+  invalides refusés, 8 et 16 bits, polarisations, troncature du nombre de pas de temps, GPU = CPU pour
+  les chemins fusionné, étagé et par morceaux, fenêtres CPU = un seul bloc), élagage par domination, largeur
+  d'un canal grossier d'après les en-têtes réels, et, si les fichiers sont présents dans `data/` (non versionnés),
+  Voyager (identique à turboSETI, SNR compris), l'extrait réel 8 bits et le `.h5` d'origine.
+  Avec `--features "gpu hdf5"` : 36 tests ; sans option : 33.
