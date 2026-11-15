@@ -98,8 +98,16 @@ Mesures (analyse complète, initialisation GPU de 0,12 à 0,19 s comprise, 3 ex�
 | Réel GBT, 504 Mio (66 M canaux, 2 pas) | 3,45 s | 1,45 s |
 
 Le temps GPU est maintenant dominé par l'initialisation (contexte CUDA) et par l'estimation du bruit
-côté CPU (~7 ms par passe sur le fichier de 504 Mio). Limites : la matrice d'entrée doit tenir dans la
-mémoire du GPU (pas de découpage ; 3 matrices au-delà de 64 pas de temps), au plus 8 Mi candidats par bloc.
+côté CPU (~7 ms par passe sur le fichier de 504 Mio). Limite : au plus 8 Mi candidats par bloc.
+**Matrices plus grandes que la mémoire du GPU** : si la matrice (ou, au-delà de 64 pas, 3 matrices) ne
+tient pas, le GPU passe automatiquement en mode « par morceaux » : la matrice reste sur le CPU et on
+traite des morceaux de colonnes avec le recouvrement nécessaire (cisaillement + arbre) ; chaque morceau
+est envoyé deux fois par passe (bruit, puis seuillage). Résultats identiques au mode résident et au CPU
+(vérifié avec des morceaux forcés de 100 000 colonnes sur les 3 fichiers, et par un test automatique pour
+les deux chemins). Plus lent car limité par le bus PCIe : 14 s au lieu de 1,4 s sur le fichier de 504 Mio
+avec ces petits morceaux. Le mode automatique à grande échelle (matrice réellement > mémoire GPU) n'a pas
+pu être testé sur de vraies données de cette taille ; `SETI_GPU_MORCEAU=<colonnes>` force le mode.
+
 Les deux chemins ont un test automatique GPU = CPU (`gpu_identique_au_cpu` : 16 pas, fusionné ;
 `gpu_etage_identique_au_cpu` : 128 pas, étagé). Le chemin étagé n'a pas été chronométré sur de gros fichiers.
 

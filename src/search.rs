@@ -14,11 +14,13 @@ pub struct Params {
     pub max_drift_hz_s: f64,
     /// Utiliser le GPU (CUDA) ; nécessite la fonctionnalité `gpu` à la compilation.
     pub gpu: bool,
+    /// Force le mode GPU « par morceaux » avec cette largeur de colonnes (tests ; sinon automatique).
+    pub gpu_morceau: Option<usize>,
 }
 
 impl Default for Params {
     fn default() -> Self {
-        Self { fscrunch: 1, snr_min: 25.0, max_drift_hz_s: 1.0, gpu: false }
+        Self { fscrunch: 1, snr_min: 25.0, max_drift_hz_s: 1.0, gpu: false, gpu_morceau: None }
     }
 }
 
@@ -67,7 +69,7 @@ pub fn search(fb: &Filterbank, p: &Params) -> Result<Vec<Candidat>, String> {
     #[cfg(feature = "gpu")]
     let mut gpu = if p.gpu {
         let t_init = std::time::Instant::now();
-        let g = crate::gpu::Gpu::new(&m)?;
+        let g = crate::gpu::Gpu::new(&m, r.blocs_par_sens, p.gpu_morceau)?;
         if std::env::var_os("SETI_PROFIL").is_some() {
             eprintln!("  [profil] initialisation GPU (contexte, NVRTC, transfert matrice) : {:?}", t_init.elapsed());
         }

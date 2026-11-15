@@ -207,3 +207,27 @@ fn gpu_etage_identique_au_cpu() {
         assert!((a.snr - b.snr).abs() < 1e-6 * a.snr.abs().max(1.0));
     }
 }
+
+/// Mode GPU « par morceaux » (matrice trop grande pour la mémoire GPU) : mêmes résultats que le CPU,
+/// pour le chemin fusionné (16 pas) et le chemin étagé (128 pas), avec des morceaux plus petits que le fichier.
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_par_morceaux_identique_au_cpu() {
+    for (nt, nchans, signaux) in [
+        (16usize, 1usize << 17, vec![(30_000usize, 2.2f64, 12.0f32), (90_000, -0.7, 12.0), (60_000, 0.0, 14.0)]),
+        (128, 1 << 15, vec![(8_000, 1.5, 4.0), (20_000, -0.4, 4.0)]),
+    ] {
+        let path = fabrique(&format!("morceaux{nt}.fil"), nt, nchans, &signaux);
+        let fb = Filterbank::open(&path).unwrap();
+        let p = Params { snr_min: 12.0, max_drift_hz_s: 1.0, ..Params::default() };
+        let cpu = search(&fb, &p).unwrap();
+        let gpu = search(&fb, &Params { gpu: true, gpu_morceau: Some(8192), ..p }).unwrap();
+        assert!(cpu.len() >= 2, "nt={nt} : {cpu:?}");
+        assert_eq!(cpu.len(), gpu.len(), "nt={nt}");
+        for (a, b) in cpu.iter().zip(&gpu) {
+            assert_eq!(a.index, b.index, "nt={nt}");
+            assert!((a.drift_hz_s - b.drift_hz_s).abs() < 1e-9);
+            assert!((a.snr - b.snr).abs() < 1e-6 * a.snr.abs().max(1.0));
+        }
+    }
+}
