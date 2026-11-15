@@ -74,8 +74,8 @@ avec les mêmes dérives que turboSETI.
 ## Mémoire et gros fichiers
 
 Sur le CPU, un fichier dont le nombre de canaux est un multiple de 2^20 (structure en canaux grossiers
-GBT/GUPPI) est traité par fenêtres de 4 canaux grossiers (+ recouvrement pour le cisaillement et
-l'arbre), puis les candidats bruts sont regroupés et élagués globalement : **résultats identiques** à un
+GBT/GUPPI) est traité par fenêtres d'environ 1 Gio de données (au moins 1 canal grossier, + recouvrement
+pour le cisaillement et l'arbre), puis les candidats bruts sont regroupés et élagués globalement : **résultats identiques** à un
 traitement en une seule fois (test `fenetres_identiques_a_un_seul_bloc`, avec des signaux qui traversent
 les frontières, et comparaison sur le fichier de 4 Gio). `SETI_CANAUX_GROSSIERS=<n>` change la taille des
 fenêtres. Sans cette structure (nombre de canaux non multiple de 2^20), le fichier est traité en une
@@ -86,7 +86,8 @@ Mesures sur un vrai fichier GBT de 4 Gio (67 M canaux × 16 pas ; Windows, 64 Go
 
 | | temps | mémoire privée (pic) | working set (pic) |
 |---|---|---|---|
-| seti CPU | 7,7 s | 0,5 Gio | 4,5 Gio (dont ~4 Gio de pages du fichier mappé en mémoire) |
+| seti CPU (fenêtres ~1 Gio, défaut) | 7,4 s | 2,1 Gio | 6,1 Gio (dont ~4 Gio de pages du fichier mappé en mémoire) |
+| seti CPU (fenêtres de 4 canaux grossiers, `SETI_CANAUX_GROSSIERS=4`) | 7,7 s | 0,5 Gio | 4,5 Gio |
 | seti GPU | 3,1 s | 8,5 Gio | 11,6 Gio |
 | turboSETI 2.3.2 CPU (64 canaux grossiers, sur le `.h5` converti) | 73 s | 3,0 Gio | 1,7 Gio |
 | turboSETI GPU (CuPy) | 61 s | non remesuré | 1,8 Gio |
@@ -94,6 +95,9 @@ Mesures sur un vrai fichier GBT de 4 Gio (67 M canaux × 16 pas ; Windows, 64 Go
 (Le « working set » inclut les pages du fichier mappé en mémoire, récupérables par le système ; la
 « mémoire privée » est la mémoire réellement allouée par le processus.)
 Une mesure antérieure à 12,3 Gio pour le CPU venait de la version qui chargeait toute la matrice.
+Compromis : des fenêtres plus petites réduisent la mémoire mais ajoutent un coût fixe par fenêtre et par
+bloc de dérive (fichier de 504 Mio à 2 pas de temps : 3,5 s avec une seule fenêtre, 6,7 s avec des fenêtres
+de 4 canaux grossiers, 12,7 s avec des fenêtres de 1 canal grossier).
 
 ## GPU (optionnel)
 

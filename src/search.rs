@@ -4,6 +4,9 @@ use crate::dat::Candidat;
 use crate::dedoppler::{elague, search_block_brut, Hit, Matrix, COARSE, TUILE};
 use crate::filterbank::Filterbank;
 
+/// Taille visée (octets) d'une fenêtre de données traitée à la fois sur le CPU.
+const FENETRE_OCTETS: usize = 1 << 30;
+
 #[derive(Debug, Clone)]
 pub struct Params {
     /// Nombre de canaux adjacents sommés avant la recherche (1 = résolution complète).
@@ -16,8 +19,8 @@ pub struct Params {
     pub gpu: bool,
     /// Force le mode GPU « par morceaux » avec cette largeur de colonnes (tests ; sinon automatique).
     pub gpu_morceau: Option<usize>,
-    /// Nombre de canaux grossiers (2^20 canaux) traités à la fois sur le CPU (4 par défaut) : borne la
-    /// mémoire utilisée. Sans effet pour un fichier sans structure en canaux grossiers ni avec le GPU.
+    /// Nombre de canaux grossiers (2^20 canaux) traités à la fois sur le CPU (par défaut : ~1 Gio de données) :
+    /// borne la mémoire utilisée. Sans effet pour un fichier sans structure en canaux grossiers ni avec le GPU.
     pub chunk_segments: Option<usize>,
 }
 
@@ -114,7 +117,9 @@ pub fn search(fb: &Filterbank, p: &Params) -> Result<Vec<Candidat>, String> {
         // (sens, bloc) puis élagués globalement : résultats identiques à un traitement en une fois.
         let chunk_cols = match p.chunk_segments {
             Some(c) if segment != usize::MAX => c.max(1) * segment,
-            None if segment != usize::MAX => 4 * segment,
+            // par défaut : fenêtre d'environ 1 Gio de données (au moins 1 canal grossier). Des fenêtres trop
+            // petites ralentissent (coût fixe par fenêtre et par bloc de dérive), trop grandes coûtent de la mémoire.
+            None if segment != usize::MAX => (FENETRE_OCTETS / (4 * nt) / segment).max(1) * segment,
             _ => n_total,
         }
         .min(n_total);
