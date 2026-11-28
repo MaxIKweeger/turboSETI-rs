@@ -1,19 +1,28 @@
 # turboSETI-rs: narrowband Doppler-drift search
 
-A command-line tool written in Rust that reads radio-telescope **filterbank** data (SIGPROC `.fil`, or
+**turboSETI-rs** is a command-line tool written in Rust that reads radio-telescope **filterbank** data (SIGPROC `.fil`, or
 Breakthrough Listen style HDF5 `.h5`) and searches for **narrowband signals whose frequency drifts
 linearly with time** (de-Doppler search). Results are written in the `.dat` text format of
 turboSETI. The search runs on the CPU (multi-threaded) or, optionally, on an NVIDIA GPU (CUDA).
 
-> **Not the official turboSETI.** This is an independent re-implementation. It is not affiliated with,
+> **turboSETI-rs is not the official turboSETI.** It is an independent re-implementation. It is not affiliated with,
 > or endorsed by, UC Berkeley SETI Research Center or the authors of
 > [turbo_seti](https://github.com/UCBerkeleySETI/turbo_seti). The crate and the executable are named
 > `seti`.
 
+## Naming used in this document
+
+| Name | Meaning | Language | Command |
+|---|---|---|---|
+| **turboSETI-rs** | this project | Rust (+ CUDA) | `seti` |
+| **turboSETI** | the original, official tool by UC Berkeley SETI Research Center ([turbo_seti](https://github.com/UCBerkeleySETI/turbo_seti)), version 2.3.2 in all comparisons | Python | `turboSETI` |
+
+Throughout this document, "turboSETI" alone always means the original Python tool, never this project.
+
 **Status: prototype.** It has been validated on a small number of real files and on synthetic data. It is
 not a proven replacement for turboSETI (see [Limitations](#limitations)).
 
-Note: source code comments and the program's console messages are in French.
+Note: the source code comments and console messages of turboSETI-rs are in French.
 
 ## Contents
 
@@ -272,7 +281,7 @@ strongest candidates (fewer here). The three above are the Voyager 1 carrier and
 A tab-separated `.dat` file with a commented header, following turboSETI's `file_writers.py`.
 Candidates are sorted by decreasing SNR.
 
-| Column | Content in this tool |
+| Column | Content written by turboSETI-rs |
 |---|---|
 | `Top_Hit_#` | rank, starting at 1 |
 | `Drift_Rate` | Hz/s |
@@ -336,7 +345,7 @@ If the matrix (or three matrices on the staged path) does not fit in free GPU me
 automatically to **chunked mode**: the file is processed in column chunks, with the overlap required by
 the shift and the tree, and each chunk is read from disk and sent to the GPU as needed.
 
-At most 8 Mi (8,388,608) raw candidates per drift block are supported; beyond that the program stops with
+At most 8 Mi (8,388,608) raw candidates per drift block are supported; beyond that turboSETI-rs stops with
 an error (threshold too low or massive interference).
 
 Automated tests compare GPU and CPU results on the fused, staged and chunked paths. The automatic switch
@@ -354,13 +363,13 @@ Measurements on a real 4 GiB GBT file (67 M channels x 16 time steps; Windows, 6
 
 | Configuration | Time | Private memory (peak) | Working set (peak) |
 |---|---|---|---|
-| seti CPU, default windows | 7.4 s | 2.1 GiB | 6.1 GiB |
-| seti CPU, `SETI_CANAUX_GROSSIERS=4` | 7.7 s | 0.5 GiB | 4.5 GiB |
-| seti GPU | 3.2 s | 4.8 GiB (includes GPU memory) | 4.5 GiB |
-| seti CPU, `.h5` | 11.6 s | 1.2 GiB | 1.2 GiB |
-| seti GPU, `.h5` | 5.6 s | 4.6 GiB | 0.4 GiB |
+| turboSETI-rs CPU, default windows | 7.4 s | 2.1 GiB | 6.1 GiB |
+| turboSETI-rs CPU, `SETI_CANAUX_GROSSIERS=4` | 7.7 s | 0.5 GiB | 4.5 GiB |
+| turboSETI-rs GPU | 3.2 s | 4.8 GiB (includes GPU memory) | 4.5 GiB |
+| turboSETI-rs CPU, `.h5` | 11.6 s | 1.2 GiB | 1.2 GiB |
+| turboSETI-rs GPU, `.h5` | 5.6 s | 4.6 GiB | 0.4 GiB |
 | turboSETI 2.3.2 CPU (64 coarse channels, converted `.h5`) | 73 s | 3.0 GiB | 1.7 GiB |
-| turboSETI GPU (CuPy) | 61 s | not re-measured | 1.8 GiB |
+| turboSETI 2.3.2 GPU (CuPy) | 61 s | not re-measured | 1.8 GiB |
 
 The working set includes pages of the memory-mapped file, which the system can reclaim. Smaller windows
 save memory but add a fixed cost per window and per drift block: on a 504 MiB file with 2 time steps, the
@@ -368,9 +377,9 @@ run took 3.5 s with one window, 6.7 s with windows of 4 coarse channels and 12.7
 
 ## Comparison with turboSETI
 
-With `--compat-turboseti` the program follows turboSETI 2.3.2:
+With `--compat-turboseti`, turboSETI-rs follows the choices of turboSETI 2.3.2:
 
-| Choice | Default mode | Compatible mode |
+| Choice | turboSETI-rs, default mode | turboSETI-rs, compatible mode (as turboSETI) |
 |---|---|---|
 | Noise estimate | median / MAD of sampled tiles | median and standard deviation (values between the 5th and 95th percentiles) of the time-summed spectrum, per coarse channel |
 | Zero drift | searched | excluded |
@@ -379,16 +388,16 @@ With `--compat-turboseti` the program follows turboSETI 2.3.2:
 | Pruning | over the whole band | within each coarse channel |
 | Ties | | broken as turboSETI does |
 
-**SNR values of the default mode are not comparable with turboSETI's.** Use the compatible mode to compare.
+**SNR values of turboSETI-rs in default mode are not comparable with turboSETI's.** Use the compatible mode to compare.
 
-Observed agreement (`-M 1 -s 25`):
+Observed agreement between turboSETI-rs (compatible mode) and turboSETI (`-M 1 -s 25`):
 
-| File | Result |
+| File | turboSETI-rs compared with turboSETI |
 |---|---|
 | Voyager 1 | 3 of 3 candidates identical (frequency, drift, SNR within 0.1 %) |
 | Synthetic file | 2 of 2 identical |
 | Real 4 GiB GBT file | 31 of 32 identical; the last differs by one drift step on an exact SNR tie at a DC spike |
-| HIP56445, 14.2 GiB HDF5 | all 12,281 turboSETI candidates found (frequency, drift, SNR within 0.2 %); this tool reports 4 more (probable cause, unverified: coarse-channel edges) |
+| HIP56445, 14.2 GiB HDF5 | all 12,281 turboSETI candidates found (frequency, drift, SNR within 0.2 %); turboSETI-rs reports 4 more (probable cause, unverified: coarse-channel edges) |
 
 ## Performance
 
@@ -396,14 +405,14 @@ All figures come from one Windows machine with an NVIDIA RTX 4070 Ti. They are n
 
 ### Small files (whole process, 3 runs), +/- 1 Hz/s
 
-| File | seti CPU | turboSETI 2.3.2 |
+| File | turboSETI-rs (Rust), CPU | turboSETI 2.3.2 (Python), CPU |
 |---|---|---|
 | Voyager 1, 64 MiB (16 x 1,048,576) | 0.24 s | 5.4 s (2.6 s of which is Python start-up) |
 | Synthetic, 256 MiB (64 x 1,048,576) | 1.3 s | 11.7 s (same) |
 
-### CPU and GPU (full analysis, including 0.12 to 0.19 s of GPU initialisation, 3 runs)
+### turboSETI-rs alone: CPU and GPU (full analysis, including 0.12 to 0.19 s of GPU initialisation, 3 runs)
 
-| File | CPU | GPU |
+| File | turboSETI-rs CPU | turboSETI-rs GPU |
 |---|---|---|
 | Voyager 1, 64 MiB (16 time steps) | 0.20 s | 0.19 s |
 | Synthetic, 256 MiB (64 time steps) | 1.15 s | 0.35 s |
@@ -416,12 +425,11 @@ On the 504 MiB file turboSETI could not be compared: blimpy rejects the file.
 14.2 GiB HDF5 file, 318,230,528 channels x 16 time steps (308 coarse channels of 1,033,216 channels),
 `-M 1 -s 25`, one run each, whole-process time (Python start-up included for turboSETI):
 
-| Engine | seti, compatible mode | turboSETI 2.3.2 | Ratio |
+| Engine | turboSETI-rs (Rust), compatible mode | turboSETI 2.3.2 (Python) | turboSETI-rs is faster by |
 |---|---|---|---|
 | CPU | 69.2 s | 1,291.5 s | 18.7x |
 | GPU | 58.7 s | 1,187.1 s | 20.2x |
-
-In default mode seti took 57.0 s on the CPU and 39.3 s on the GPU and found 23,721 candidates (identical
+In default mode turboSETI-rs took 57.0 s on the CPU and 39.3 s on the GPU and found 23,721 candidates (identical
 on both). A later GPU run in default mode took 44.6 s, with the same number of candidates.
 
 Most candidates on this file are radio-frequency interference. No astronomical interpretation is made
