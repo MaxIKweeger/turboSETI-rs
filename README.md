@@ -8,13 +8,13 @@ turboSETI. The search runs on the CPU (multi-threaded) or, optionally, on an NVI
 > **turboSETI-rs is not the official turboSETI.** It is an independent re-implementation. It is not affiliated with,
 > or endorsed by, UC Berkeley SETI Research Center or the authors of
 > [turbo_seti](https://github.com/UCBerkeleySETI/turbo_seti). The crate and the executable are named
-> `seti`.
+> `turboSETI-rs` (the Rust library is `turboseti_rs`).
 
 ## Naming used in this document
 
 | Name | Meaning | Language | Command |
 |---|---|---|---|
-| **turboSETI-rs** | this project | Rust (+ CUDA) | `seti` |
+| **turboSETI-rs** | this project | Rust (+ CUDA) | `turboSETI-rs` |
 | **turboSETI** | the original, official tool by UC Berkeley SETI Research Center ([turbo_seti](https://github.com/UCBerkeleySETI/turbo_seti)), version 2.3.2 in all comparisons | Python | `turboSETI` |
 
 Throughout this document, "turboSETI" alone always means the original Python tool, never this project.
@@ -74,7 +74,7 @@ cargo build --release --features gpu           # CPU and GPU, .fil only
 cargo build --release --features "gpu hdf5"    # everything
 ```
 
-The executable is `target/release/seti` (`target\release\seti.exe` on Windows).
+The executable is `target/release/turboSETI-rs` (`target\release\turboSETI-rs.exe` on Windows).
 
 | Cargo feature | Effect | Dependency |
 |---|---|---|
@@ -86,7 +86,7 @@ Always-on dependencies: `memmap2` and `rayon`.
 ## Usage
 
 ```
-seti <file> [fscrunch=1] [snr=25] [max_drift_hz_s=1.0] [output.dat] [options]
+turboSETI-rs <file> [fscrunch=1] [snr=25] [max_drift_hz_s=1.0] [output.dat] [options]
 ```
 
 ### Positional arguments
@@ -123,17 +123,17 @@ The default output path is the input path with a trailing `.fil` removed, follow
 
 ### Syntax examples
 
-Linux/macOS-style paths are shown. In Windows PowerShell, replace `seti` with
-`.\target\release\seti.exe`.
+Linux/macOS-style paths are shown. In Windows PowerShell, replace `turboSETI-rs` with
+`.\target\release\turboSETI-rs.exe`.
 
 #### Basic runs
 
 ```sh
 # all defaults: fscrunch 1, SNR >= 25, +/- 1 Hz/s, output voyager.dat
-seti voyager.fil
+turboSETI-rs voyager.fil
 
 # HDF5 input (hdf5 feature); the default output is voyager.h5.dat
-seti voyager.h5
+turboSETI-rs voyager.h5
 
 # build and run in one step, through cargo
 cargo run --release --features "gpu hdf5" -- voyager.fil
@@ -142,11 +142,11 @@ cargo run --release --features "gpu hdf5" -- voyager.fil
 #### Positional arguments
 
 ```sh
-#    file         fscrunch  snr  max_drift  output
-seti voyager.fil  1
-seti voyager.fil  1         10
-seti voyager.fil  1         10   4.0
-seti voyager.fil  1         10   4.0        results/voyager.dat
+#            file         fscrunch  snr  max_drift  output
+turboSETI-rs voyager.fil  1
+turboSETI-rs voyager.fil  1         10
+turboSETI-rs voyager.fil  1         10   4.0
+turboSETI-rs voyager.fil  1         10   4.0        results/voyager.dat
 ```
 
 The output directory must already exist.
@@ -155,16 +155,16 @@ The output directory must already exist.
 
 ```sh
 # more sensitive (and more false positives)
-seti obs.fil 1 15 1.0 obs_snr15.dat
+turboSETI-rs obs.fil 1 15 1.0 obs_snr15.dat
 
 # strong signals only
-seti obs.fil 1 100 1.0 obs_snr100.dat
+turboSETI-rs obs.fil 1 100 1.0 obs_snr100.dat
 
 # wider drift range: +/- 4 Hz/s (more drift blocks, longer run)
-seti obs.fil 1 25 4.0 obs_drift4.dat
+turboSETI-rs obs.fil 1 25 4.0 obs_drift4.dat
 
 # sum 4 adjacent channels before searching
-seti obs.fil 4 25 4.0 obs_f4.dat
+turboSETI-rs obs.fil 4 25 4.0 obs_f4.dat
 ```
 
 #### Options
@@ -173,37 +173,37 @@ Options start with `--` and can be placed anywhere on the command line.
 
 ```sh
 # GPU
-seti obs.fil --gpu
-seti obs.h5 1 25 1.0 obs.dat --gpu
+turboSETI-rs obs.fil --gpu
+turboSETI-rs obs.h5 1 25 1.0 obs.dat --gpu
 
 # turboSETI-compatible SNR and drift grid, CPU then GPU
-seti obs.h5 1 25 1.0 compat_cpu.dat --compat-turboseti
-seti obs.h5 1 25 1.0 compat_gpu.dat --compat-turboseti --gpu
+turboSETI-rs obs.h5 1 25 1.0 compat_cpu.dat --compat-turboseti
+turboSETI-rs obs.h5 1 25 1.0 compat_gpu.dat --compat-turboseti --gpu
 
 # second polarisation of a multi-polarisation file
-seti obs.fil 1 25 1.0 obs_pol1.dat --pol=1
+turboSETI-rs obs.fil 1 25 1.0 obs_pol1.dat --pol=1
 
 # 20 time steps in the file: analyse the first 16
-seti obs.fil 1 25 1.0 obs.dat --tronquer
+turboSETI-rs obs.fil 1 25 1.0 obs.dat --tronquer
 ```
 
 #### Environment variables
 
 ```sh
 # bash: smaller CPU windows (less memory)
-SETI_CANAUX_GROSSIERS=4 seti obs.fil 1 25 1.0 obs.dat
+SETI_CANAUX_GROSSIERS=4 turboSETI-rs obs.fil 1 25 1.0 obs.dat
 
 # bash: print stage timings
-SETI_PROFIL=1 seti obs.fil --gpu
+SETI_PROFIL=1 turboSETI-rs obs.fil --gpu
 
 # bash: force GPU chunked mode
-SETI_GPU_MORCEAU=100000 seti obs.fil 1 25 1.0 obs.dat --gpu
+SETI_GPU_MORCEAU=100000 turboSETI-rs obs.fil 1 25 1.0 obs.dat --gpu
 ```
 
 ```powershell
 # PowerShell: set, run, then remove
 $env:SETI_CANAUX_GROSSIERS = "4"
-.\target\release\seti.exe obs.fil 1 25 1.0 obs.dat
+.\target\release\turboSETI-rs.exe obs.fil 1 25 1.0 obs.dat
 Remove-Item Env:SETI_CANAUX_GROSSIERS
 ```
 
@@ -212,26 +212,26 @@ Remove-Item Env:SETI_CANAUX_GROSSIERS
 ```powershell
 # PowerShell
 Measure-Command {
-  .\target\release\seti.exe obs.h5 1 25 1.0 obs.dat --gpu | Out-Default
+  .\target\release\turboSETI-rs.exe obs.h5 1 25 1.0 obs.dat --gpu | Out-Default
 } | Select-Object TotalSeconds
 ```
 
 ```sh
 # bash
-time seti obs.h5 1 25 1.0 obs.dat --gpu
+time turboSETI-rs obs.h5 1 25 1.0 obs.dat --gpu
 ```
 
 #### Processing several files
 
 ```sh
 # bash
-for f in data/*.fil; do seti "$f" 1 25 1.0 "${f%.fil}.dat" --gpu; done
+for f in data/*.fil; do turboSETI-rs "$f" 1 25 1.0 "${f%.fil}.dat" --gpu; done
 ```
 
 ```powershell
 # PowerShell
 Get-ChildItem data\*.fil | ForEach-Object {
-  .\target\release\seti.exe $_.FullName 1 25 1.0 ($_.FullName -replace '\.fil$', '.dat') --gpu
+  .\target\release\turboSETI-rs.exe $_.FullName 1 25 1.0 ($_.FullName -replace '\.fil$', '.dat') --gpu
 }
 ```
 
@@ -330,7 +330,7 @@ The last `nt` channels of the search domain are ignored (edge effect).
 
 ```sh
 cargo build --release --features gpu
-seti observation.fil 1 25 1.0 observation.dat --gpu
+turboSETI-rs observation.fil 1 25 1.0 observation.dat --gpu
 ```
 
 CUDA kernels are compiled at run time with NVRTC and the resulting PTX is cached in the system temporary
@@ -471,7 +471,7 @@ cargo test --release --features "gpu hdf5"    # 36 tests (requires a CUDA GPU)
 
 | Path | Content |
 |---|---|
-| `src/bin/seti.rs` | command-line interface |
+| `src/bin/turboSETI-rs.rs` | command-line interface |
 | `src/header.rs` | SIGPROC header parser |
 | `src/filterbank.rs` | `.fil` and `.h5` readers |
 | `src/dedoppler.rs` | Taylor tree, tiling, noise statistics |

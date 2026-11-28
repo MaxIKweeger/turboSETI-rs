@@ -228,7 +228,7 @@ fn charge_ptx() -> Result<Ptx, String> {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     KERNELS.hash(&mut h);
     "compute_75".hash(&mut h);
-    let chemin = std::env::temp_dir().join(format!("seti_noyaux_{:016x}.ptx", h.finish()));
+    let chemin = std::env::temp_dir().join(format!("turboseti_rs_noyaux_{:016x}.ptx", h.finish()));
     if let Ok(src) = std::fs::read_to_string(&chemin) {
         if src.contains(".visible .entry fused_hits") {
             return Ok(Ptx::from_src(src));

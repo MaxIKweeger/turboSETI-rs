@@ -188,16 +188,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "seti"
-version = "0.1.0"
-dependencies = [
- "cudarc",
- "memmap2",
- "rayon",
- "rust-hdf5",
-]
-
-[[package]]
 name = "simd-adler32"
 version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -212,6 +202,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "turboSETI-rs"
+version = "0.1.0"
+dependencies = [
+ "cudarc",
+ "memmap2",
+ "rayon",
+ "rust-hdf5",
 ]
 
 [[package]]

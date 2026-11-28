@@ -1,8 +1,8 @@
 //! Tests de bout en bout : on fabrique de vrais fichiers .fil (en-tête SIGPROC + données) dans un
 //! dossier temporaire, puis on les passe par la chaîne complète (lecture mmap -> arbre -> candidats).
 
-use seti::filterbank::Filterbank;
-use seti::search::{search, Params};
+use turboseti_rs::filterbank::Filterbank;
+use turboseti_rs::search::{search, Params};
 use std::path::PathBuf;
 
 struct Lcg(u64);
@@ -52,14 +52,14 @@ fn fabrique(nom: &str, nt: usize, nchans: usize, signaux: &[(usize, f64, f32)]) 
     for v in &data {
         b.extend(v.to_le_bytes());
     }
-    let dir = std::env::temp_dir().join("seti_tests");
+    let dir = std::env::temp_dir().join("turboseti_rs_tests");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(nom);
     std::fs::write(&path, b).unwrap();
     path
 }
 
-fn dans(c: &seti::dat::Candidat, canal: usize, derive_hz_s: f64) -> bool {
+fn dans(c: &turboseti_rs::dat::Candidat, canal: usize, derive_hz_s: f64) -> bool {
     c.index.abs_diff(canal) <= 3 && (c.drift_hz_s - derive_hz_s).abs() < 0.02
 }
 
@@ -116,7 +116,7 @@ fn nombre_de_pas_de_temps_non_puissance_de_2_refuse() {
 
 #[test]
 fn fichier_tronque_ou_inconnu_est_refuse() {
-    let dir = std::env::temp_dir().join("seti_tests");
+    let dir = std::env::temp_dir().join("turboseti_rs_tests");
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join("pas_un_fil.fil");
     std::fs::write(&p, b"ceci n'est pas un filterbank").unwrap();
@@ -272,7 +272,7 @@ fn mode_turboseti_donne_les_snr_de_turboseti_sur_voyager() {
         return;
     }
     let fb = Filterbank::open(p).unwrap();
-    let c = search(&fb, &Params { mode: seti::search::Mode::TurboSeti, ..Params::default() }).unwrap();
+    let c = search(&fb, &Params { mode: turboseti_rs::search::Mode::TurboSeti, ..Params::default() }).unwrap();
     assert_eq!(c.len(), 3, "{c:?}");
     // (canal, dérive Hz/s, SNR) de turboSETI
     for (idx, derive, snr) in [(739_933usize, -0.397966f64, 30.612337f64), (747_929, -0.377557, 245.709641), (756_037, -0.397966, 31.220861)] {
@@ -302,7 +302,7 @@ fn ecrit_fil_valeurs(nom: &str, nbits: u32, nt: usize, nchans: usize, vals: &[u3
             _ => b.extend((v as f32).to_le_bytes()),
         }
     }
-    let dir = std::env::temp_dir().join("seti_tests");
+    let dir = std::env::temp_dir().join("turboseti_rs_tests");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(nom);
     std::fs::write(&path, b).unwrap();
@@ -372,7 +372,7 @@ fn ecrit_fil_pol(nom: &str, nt: usize, nifs: usize, nchans: usize, vals: &[Vec<f
             b.extend(x.to_le_bytes());
         }
     }
-    let dir = std::env::temp_dir().join("seti_tests");
+    let dir = std::env::temp_dir().join("turboseti_rs_tests");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(nom);
     std::fs::write(&path, b).unwrap();

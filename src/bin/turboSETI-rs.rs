@@ -1,9 +1,12 @@
-use seti::dat::{formate, EnTete};
-use seti::filterbank::Filterbank;
-use seti::search::{resume, search, Mode, Params};
+// Le nom de l'exécutable (turboSETI-rs) n'est pas en snake_case, volontairement.
+#![allow(non_snake_case)]
+
+use turboseti_rs::dat::{formate, EnTete};
+use turboseti_rs::filterbank::Filterbank;
+use turboseti_rs::search::{resume, search, Mode, Params};
 use std::time::Instant;
 
-const USAGE: &str = "usage : seti <fichier.fil> [fscrunch=1] [snr=25] [max_drift_hz_s=1.0] [sortie.dat] [--gpu] [--compat-turboseti] [--pol=N] [--tronquer]";
+const USAGE: &str = "usage : turboSETI-rs <fichier.fil> [fscrunch=1] [snr=25] [max_drift_hz_s=1.0] [sortie.dat] [--gpu] [--compat-turboseti] [--pol=N] [--tronquer]";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut a: Vec<String> = std::env::args().collect();
