@@ -32,6 +32,7 @@ Note: the source code comments and console messages of turboSETI-rs are in Frenc
 - [Usage](#usage)
 - [Input formats](#input-formats)
 - [Output format](#output-format)
+- [ON/OFF cadence analysis](#onoff-cadence-analysis)
 - [How it works](#how-it-works)
 - [GPU engine](#gpu-engine)
 - [Memory use and large files](#memory-use-and-large-files)
@@ -51,6 +52,7 @@ Note: the source code comments and console messages of turboSETI-rs are in Frenc
 - Multi-threaded CPU engine with bounded memory on files that have a coarse-channel structure.
 - Optional CUDA engine, including a chunked mode for matrices larger than GPU memory.
 - Optional turboSETI-compatible mode for directly comparable SNR values.
+- ON/OFF cadence analysis of `.dat` files (`cadence` subcommand).
 
 ## Requirements
 
@@ -279,11 +281,13 @@ strongest candidates (fewer here). The three above are the Voyager 1 carrier and
 ## Output format
 
 A tab-separated `.dat` file with a commented header, following turboSETI's `file_writers.py`.
-Candidates are sorted by decreasing SNR.
+In default mode candidates are sorted by decreasing SNR. With `--compat-turboseti` they are written in
+increasing channel order, as turboSETI does: the hit numbers matter to the
+[cadence analysis](#onoff-cadence-analysis).
 
 | Column | Content written by turboSETI-rs |
 |---|---|
-| `Top_Hit_#` | rank, starting at 1 |
+| `Top_Hit_#` | line number, starting at 1 |
 | `Drift_Rate` | Hz/s |
 | `SNR` | see [How it works](#how-it-works); depends on the mode |
 | `Uncorrected_Frequency` | MHz, at the first time step |
@@ -295,6 +299,93 @@ Candidates are sorted by decreasing SNR.
 | `Full_number_of_hits` | total number of candidates in the file |
 
 `RA` and `DEC` are not read from the input and are written as `N/A`.
+
+## ON/OFF cadence analysis
+
+A signal coming from the observed star should appear when the telescope points at it (**ON**) and
+disappear when it points elsewhere (**OFF**). The `cadence` subcommand applies this filter to a set of
+`.dat` files. The method is the one of turboSETI's
+[`find_event`](https://github.com/UCBerkeleySETI/turbo_seti/blob/master/turbo_seti/find_event/find_event.py),
+re-implemented in Rust (see also [arXiv:1906.07750](https://arxiv.org/abs/1906.07750)).
+
+```
+turboSETI-rs cadence <on1.dat> <off1.dat> [on2.dat off2.dat ...] [options]
+```
+
+Files are given **in observation order**, ON and OFF alternating. They can be written by turboSETI-rs or
+by turboSETI.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--filtre=1\|2\|3` | `3` | filter level, see below |
+| `--premier=ON\|OFF` | `ON` | type of the first file |
+| `--snr=S` | none | keep hits with SNR strictly above `S` |
+| `--derive-min=D` | none | keep hits with an absolute drift rate strictly above `D` Hz/s |
+| `--derive-max=D` | none | keep hits with an absolute drift rate strictly below `D` Hz/s |
+| `--derive-nulle` | off | also keep zero-drift hits |
+| `--csv=FILE` | none | write the result as CSV, with turboSETI's columns; an existing file is overwritten |
+| `--compat-turboseti` | off | reproduce turboSETI's behaviour |
+
+| Level | An ON hit is kept if... |
+|---|---|
+| 1 | it passes the drift and SNR filters |
+| 2 | in addition, **no** OFF hit lies within `file_max_drift x obs_length` of its frequency |
+| 3 | in addition, it is found in **every** ON observation, at the predicted frequency `f + drift x delay`, within `\|drift\| x 2 x obs_length` |
+
+A zero drift used to build a range is replaced by `DELTAF / DELTAT`, as in turboSETI.
+
+### Examples
+
+```sh
+# 1. search each observation (here ABACAD-like: ON, OFF, ON, OFF, ON, OFF)
+for f in cadence/*.h5; do turboSETI-rs "$f" 1 10 4.0 "${f%.h5}.dat" --compat-turboseti; done
+
+# 2. events present in all ON observations and in no OFF observation
+turboSETI-rs cadence cadence/*.dat --snr=10 --csv=events.csv
+
+# level 2 only, cadence starting with an OFF observation
+turboSETI-rs cadence off1.dat on1.dat off2.dat on2.dat --premier=OFF --filtre=2
+
+# same result as turboSETI's find_event
+turboSETI-rs cadence cadence/*.dat --snr=10 --compat-turboseti --csv=events_compat.csv
+```
+
+```powershell
+# PowerShell: files sorted by name, which here is the observation order
+$dats = (Get-ChildItem cadence\*.dat | Sort-Object Name).FullName
+.\target\release\turboSETI-rs.exe cadence @dats --snr=10 --csv=events.csv
+```
+
+### Difference from turboSETI
+
+At level 3, turboSETI removes duplicates using the hit number **inside its file**, which is not unique
+across files, so it can drop rows. By default turboSETI-rs keeps every ON hit belonging to an event, once;
+`--compat-turboseti` reproduces turboSETI's behaviour. On 600 random synthetic cadences, 317 produced
+level-3 events and turboSETI omitted rows in 83 of them (105 rows).
+
+By default turboSETI-rs also rejects files that are out of time order, have different `DELTAF` or
+`DELTAT`, or whose ON observations name several sources.
+
+Not supported: non-alternating ("complex") cadences, and splitting a long list into several cadences.
+
+### Validation
+
+**Random cadences.** On 2,000 random synthetic cadences (levels 1 to 3, all filters), the compatible mode
+produced the same rows as turboSETI 2.3.2 `find_event`: 6,021 rows compared, no difference.
+
+**Real cadence.** The six Voyager 1 observations of the
+[turbo_seti tutorial](https://github.com/UCBerkeleySETI/turbo_seti/tree/master/tutorial) (about 288 MB;
+see `tutorial/initialise.ipynb` there for the download links), `-M 4 -s 10`, compatible mode:
+
+| Step | turboSETI 2.3.2 | turboSETI-rs, compatible mode |
+|---|---|---|
+| Search: 3 hits per ON file, none per OFF file | yes | same frequencies, drifts and SNR |
+| Level 1 | 9 rows | 9 identical rows |
+| Level 2 | 9 rows | 9 identical rows |
+| Level 3 | 2 rows | 2 identical rows |
+
+In default mode level 3 returns 6 rows: both signals in each of the three ON observations. Searching the six
+files took 8.2 s with turboSETI-rs (CPU) and 46.9 s with turboSETI (one run).
 
 ## How it works
 
@@ -454,16 +545,19 @@ here.
 ## Tests
 
 ```sh
-cargo test --release                          # 33 tests
-cargo test --release --features "gpu hdf5"    # 36 tests (requires a CUDA GPU)
+cargo test --release                          # 41 tests
+cargo test --release --features "gpu hdf5"    # 44 tests (requires a CUDA GPU)
 ```
 
 - **Unit tests:** header parser, Taylor tree against direct summation for all drifts and channels, tiled
   against global search, turboSETI noise statistics, pruning, coarse-channel width from real headers,
-  `.dat` format.
+  `.dat` format, cadence filter levels and boundaries.
 - **Integration tests** (`tests/integration.rs`): generated `.fil` files with injected signals (opposite
   drifts, more than one channel per step, noise only, close signals, invalid files, 8/16-bit data,
   polarisations, time truncation), GPU against CPU, windowed against single-pass processing.
+- **Cadence comparison:** `tests/compare_find_event.py` compares the cadence analysis with turboSETI on
+  300 random cadences. `cargo test` runs it when a `venv/` containing `turbo_seti` exists in the project
+  directory.
 - Some tests use real files expected in `data/` (not versioned). They are skipped, and reported as
   passed, when those files are absent.
 
@@ -478,7 +572,9 @@ cargo test --release --features "gpu hdf5"    # 36 tests (requires a CUDA GPU)
 | `src/search.rs` | search orchestration, windows, pruning |
 | `src/gpu.rs` | CUDA engine and kernels |
 | `src/dat.rs` | `.dat` writer |
+| `src/cadence.rs` | `.dat` reader and ON/OFF analysis |
 | `tests/integration.rs` | integration tests |
+| `tests/compare_find_event.py` | comparison with turboSETI `find_event` |
 
 ## License
 

@@ -1,3 +1,4 @@
+pub mod cadence;
 pub mod dat;
 pub mod dedoppler;
 pub mod filterbank;

@@ -426,3 +426,46 @@ fn troncature_du_nombre_de_pas_de_temps() {
     let c = search(&fb, &p).unwrap();
     assert!(c.iter().any(|x| x.index.abs_diff(30_000) <= 2), "{c:?}");
 }
+
+/// Compare l'analyse de cadence à `find_event` de turboSETI. Ignoré si le venv local est absent.
+#[test]
+fn cadence_identique_a_turboseti_si_present() {
+    let python = ["venv/Scripts/python.exe", "venv/bin/python"].iter().map(std::path::Path::new).find(|p| p.exists());
+    let Some(python) = python else {
+        eprintln!("venv avec turbo_seti absent : test ignoré");
+        return;
+    };
+    let dossier = std::env::temp_dir().join(format!("turboseti_rs_cadence_{}", std::process::id()));
+    let sortie = std::process::Command::new(python)
+        .arg("tests/compare_find_event.py")
+        .arg(env!("CARGO_BIN_EXE_turboSETI-rs"))
+        .arg(&dossier)
+        .arg("300")
+        .env("PYTHONIOENCODING", "utf-8")
+        .output()
+        .expect("lancement de python");
+    let _ = std::fs::remove_dir_all(&dossier);
+    assert!(sortie.status.success(), "{}{}", String::from_utf8_lossy(&sortie.stdout), String::from_utf8_lossy(&sortie.stderr));
+}
+
+/// En mode compatible, le `.dat` est numéroté dans l'ordre des canaux (comme turboSETI), sinon par SNR.
+#[test]
+fn ordre_des_lignes_du_dat_selon_le_mode() {
+    let f = fabrique("ordre_dat.fil", 16, 8192, &[(2000, hz_par_s(0.4), 8.0), (6000, hz_par_s(0.4), 16.0)]);
+    let ordre = |options: &[&str]| -> Vec<usize> {
+        let sortie = f.with_extension(format!("{}.dat", options.len()));
+        let statut = std::process::Command::new(env!("CARGO_BIN_EXE_turboSETI-rs"))
+            .arg(&f)
+            .args(["1", "25", "1.0"])
+            .arg(&sortie)
+            .args(options)
+            .output()
+            .unwrap();
+        assert!(statut.status.success());
+        let d = turboseti_rs::cadence::lire_dat(&std::fs::read_to_string(&sortie).unwrap()).unwrap();
+        d.touches.iter().map(|t| t.index as usize).collect()
+    };
+    let (normal, compat) = (ordre(&[]), ordre(&["--compat-turboseti"]));
+    assert!(normal.len() >= 2 && normal.windows(2).any(|w| w[0] > w[1]), "{normal:?}");
+    assert!(compat.len() >= 2 && compat.windows(2).all(|w| w[0] < w[1]), "{compat:?}");
+}
