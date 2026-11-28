@@ -1,221 +1,477 @@
-# seti : recherche de signaux à bande étroite dans des fichiers filterbank
+# turboSETI (Rust): narrowband Doppler-drift search
 
-Outil en ligne de commande (Rust) qui lit un fichier **filterbank SIGPROC (`.fil`)** et cherche des
-signaux à bande étroite avec **dérive de fréquence** (de-doppler), comme
-[turboSETI](https://github.com/UCBerkeleySETI/turbo_seti). Le résultat est un fichier `.dat` au
-format texte de turboSETI.
+A command-line tool written in Rust that reads radio-telescope **filterbank** data (SIGPROC `.fil`, or
+Breakthrough Listen style HDF5 `.h5`) and searches for **narrowband signals whose frequency drifts
+linearly with time** (de-Doppler search). Results are written in the `.dat` text format of
+turboSETI. The search runs on the CPU (multi-threaded) or, optionally, on an NVIDIA GPU (CUDA).
 
-État : prototype validé sur un fichier réel (Voyager 1) et des données synthétiques. Ce n'est pas
-un remplacement éprouvé de turboSETI (voir « Limites »).
+> **Not the official turboSETI.** This is an independent re-implementation. It is not affiliated with,
+> or endorsed by, UC Berkeley SETI Research Center or the authors of
+> [turbo_seti](https://github.com/UCBerkeleySETI/turbo_seti). The crate and the executable are named
+> `seti`.
 
-## Utilisation
+**Status: prototype.** It has been validated on a small number of real files and on synthetic data. It is
+not a proven replacement for turboSETI (see [Limitations](#limitations)).
 
-```
-cargo build --release
-target/release/seti <fichier.fil> [fscrunch=1] [snr=25] [max_drift_hz_s=1.0] [sortie.dat] [options]
-```
+Note: source code comments and the program's console messages are in French.
 
-- `fscrunch` : nombre de canaux adjacents sommés avant la recherche (1 = résolution complète).
-- `snr` : seuil de détection, en écarts-types robustes (médiane/MAD).
-- `max_drift_hz_s` : dérive maximale recherchée, dans les deux sens.
-- `--gpu` : calcul sur GPU NVIDIA (voir « GPU » ci-dessous).
-- `--compat-turboseti` : mode compatible turboSETI (voir « Comparaison avec turboSETI »).
-- `--pol=N` : polarisation analysée pour un fichier à plusieurs polarisations (0 par défaut).
-- `--tronquer` : si le nombre de pas de temps n'est pas une puissance de 2, ne garder que les `2^k` premiers
-  (avec un avertissement) au lieu de refuser le fichier.
-- Sortie par défaut : `<fichier>.dat`.
+## Contents
 
-Fichiers HDF5 (`.h5`, format Breakthrough Listen / blimpy : jeu de données `data` en
-temps × polarisations × canaux, filtre bitshuffle + LZ4) : compiler avec `--features hdf5`
-(bibliothèque Rust pure `rust-hdf5`, aucune bibliothèque C à installer), puis
-`seti fichier.h5`. L'extension `.h5`/`.hdf5` choisit le lecteur. Sans cette option, un `.h5` est
-refusé avec un message clair.
+- [Features](#features)
+- [Requirements](#requirements)
+- [Build](#build)
+- [Usage](#usage)
+- [Input formats](#input-formats)
+- [Output format](#output-format)
+- [How it works](#how-it-works)
+- [GPU engine](#gpu-engine)
+- [Memory use and large files](#memory-use-and-large-files)
+- [Comparison with turboSETI](#comparison-with-turboseti)
+- [Performance](#performance)
+- [Limitations](#limitations)
+- [Tests](#tests)
+- [Project layout](#project-layout)
+- [License](#license)
 
-Formats de valeurs : 32 bits (`float32`), 8 et 16 bits (entiers non signés, convertis en flottants), pour
-les `.fil` comme pour les `.h5`. Le nombre de pas de temps doit être une puissance de 2 (sinon : erreur,
-ou `--tronquer`). Une seule polarisation est analysée à la fois (`--pol`).
+## Features
 
-## Méthode
+- Taylor-tree de-Doppler search over positive and negative drift rates, with "drift blocks" for rates
+  above one channel per time step.
+- SIGPROC `.fil` (memory-mapped) and, with the `hdf5` feature, `.h5` files (pure Rust reader, no C library).
+- 8-bit, 16-bit (unsigned integers) and 32-bit float samples.
+- Multi-threaded CPU engine with bounded memory on files that have a coarse-channel structure.
+- Optional CUDA engine, including a chunked mode for matrices larger than GPU memory.
+- Optional turboSETI-compatible mode for directly comparable SNR values.
 
-1. Lecture en mémoire mappée (`memmap2`) ; l'en-tête SIGPROC est lu d'après l'implémentation de
-   référence de `blimpy`. Les données ne sont pas alignées sur 4 octets (début à l'octet 382 pour
-   Voyager) : elles sont décodées valeur par valeur.
-2. **Arbre de Taylor** : pour chaque dérive entière `j` et chaque canal de départ, somme des valeurs
-   le long de la droite correspondante, en `O(nt · log nt · n)`. Ne couvre que 1 canal de dérive
-   par pas de temps.
-3. **Blocs de dérive** (comme turboSETI, `populate_tree`) : pour aller au-delà, les lignes sont
-   décalées de `b·t` canaux (« cisaillement ») avant l'arbre, un bloc par tranche de `nt−1` canaux.
-   Pas de dérive : `Δf / ((nt−1)·Δt)`, identique à turboSETI.
-4. Dérives négatives : même calcul sur l'axe des canaux inversé.
-5. **Calcul par tuiles** de 2 048 canaux qui tiennent dans le cache : cisaillement, arbre et
-   seuillage sont fusionnés, la matrice n'est lue qu'une fois. Parallélisation avec `rayon`.
-6. Bruit : médiane et MAD communs à toutes les dérives, estimés sur ~32 tuiles **par canal grossier**
-   (la réponse de l'instrument varie beaucoup sur une bande large ; une seule estimation globale donnait
-   des millions de faux candidats sur un fichier GBT de 66 M canaux). La largeur d'un canal grossier est
-   **déduite de l'en-tête** : `nchans / round(bande / 2,9296875 MHz)` (2^20 canaux pour la plupart des fichiers
-   GBT à 2,79 Hz, mais 1 032 192 ou 1 033 216 pour d'autres produits ; sans structure exploitable, le fichier
-   entier est un seul canal). Le pic DC de chaque canal grossier est remplacé par la médiane de ses 64 voisins.
-7. Élagage comme le `tophitsearch` de turboSETI : une détection est écartée si, à moins de 2 × (dérive max en
-   canaux), une autre a un SNR strictement supérieur.
+## Requirements
 
-## Résultats mesurés (Windows, CPU, 3 exécutions, processus entier)
-
-| Fichier | seti | turboSETI 2.3.2 |
+| Component | Needed for | Notes |
 |---|---|---|
-| Voyager 1, 64 Mio (16 pas × 1 048 576 canaux), ±1 Hz/s | 0,24 s | 5,4 s (dont 2,6 s de démarrage Python) |
-| Synthétique, 256 Mio (64 pas × 1 048 576 canaux), ±1 Hz/s | 1,3 s | 11,7 s (idem) |
+| Rust 1.85 or later | everything | the crate uses the 2024 edition; tested with 1.95 |
+| NVIDIA GPU and driver | `gpu` feature | compute capability 7.5 or higher (kernels are compiled for `compute_75`) |
+| CUDA Toolkit (NVRTC) | `gpu` feature | loaded at run time; tested with CUDA 13.3 and an RTX 4070 Ti |
 
-Fichier GBT réel plus gros (`voyager_f1032192_t300_v2.fil`, 504 Mio, 66 060 288 canaux × 2 pas de
-temps, VOYAGER1, 2016) : analyse complète en 3,5 s, 22 candidats, dont la porteuse de Voyager
-(8420,2164 MHz, −0,107 Hz/s) et ses deux bandes latérales à ±22,6 kHz ; la plupart des autres sont
-à dérive nulle (raies fixes ou RFI), non vérifiés un par un. turboSETI **n'a pas pu être comparé**
-sur ce fichier : blimpy le rejette (« HDF5 Time-dimension data corruption », il lit le 3e pas de
-temps et le fichier n'en a que 2).
+Developed and tested on Windows 11. Other operating systems have not been tested.
 
-Sur Voyager (16 pas), les 3 candidats (porteuse à 8419,297028 MHz, −0,3776 Hz/s, canal 747 929, et deux
-bandes latérales à ±22,66 kHz, −0,398 Hz/s) sont **identiques à ceux de turboSETI** en fréquence,
-canal et dérive. Sur le fichier synthétique, les 2 signaux injectés sont retrouvés aux bons canaux,
-avec les mêmes dérives que turboSETI.
+## Build
 
-## Mémoire et gros fichiers
+```sh
+git clone https://github.com/MaxIKweeger/turboSETI.git
+cd turboSETI
 
-Sur le CPU, un fichier à structure en canaux grossiers (voir ci-dessus) est traité par fenêtres d'environ 1 Gio de données (au moins 1 canal grossier, + recouvrement
-pour le cisaillement et l'arbre), puis les candidats bruts sont regroupés et élagués globalement : **résultats identiques** à un
-traitement en une seule fois (test `fenetres_identiques_a_un_seul_bloc`, avec des signaux qui traversent
-les frontières, et comparaison sur le fichier de 4 Gio). `SETI_CANAUX_GROSSIERS=<n>` change la taille des
-fenêtres. Sans cette structure, le fichier est traité en une
-fois : la mémoire est alors proportionnelle à la taille du fichier. Le GPU lit la matrice par
-fenêtres directement depuis le fichier et l'envoie sur la carte (pas de copie complète sur le CPU).
-Les fichiers HDF5 sont lus ligne par ligne (la décompression est parallélisée par la bibliothèque) :
-une lecture parallèle imbriquée avait provoqué un blocage avec le GPU sur le fichier de 4 Gio.
+cargo build --release                          # CPU, .fil only
+cargo build --release --features hdf5          # CPU, .fil and .h5
+cargo build --release --features gpu           # CPU and GPU, .fil only
+cargo build --release --features "gpu hdf5"    # everything
+```
 
-Mesures (une exécution chacune) sur un vrai fichier GBT de 4 Gio (67 M canaux × 16 pas ; Windows, 64 Go de RAM) :
+The executable is `target/release/seti` (`target\release\seti.exe` on Windows).
 
-| | temps | mémoire privée (pic) | working set (pic) |
-|---|---|---|---|
-| seti CPU (fenêtres ~1 Gio, défaut) | 7,4 s | 2,1 Gio | 6,1 Gio (dont ~4 Gio de pages du fichier mappé en mémoire) |
-| seti CPU (fenêtres de 4 canaux grossiers, `SETI_CANAUX_GROSSIERS=4`) | 7,7 s | 0,5 Gio | 4,5 Gio |
-| seti GPU (matrice envoyée par fenêtres, sans copie complète sur le CPU) | 3,2 s | 4,8 Gio (la mémoire du GPU y est comptée) | 4,5 Gio |
-| seti CPU, fichier `.h5` | 11,6 s | 1,2 Gio | 1,2 Gio |
-| seti GPU, fichier `.h5` | 5,6 s | 4,6 Gio | 0,4 Gio |
-| turboSETI 2.3.2 CPU (64 canaux grossiers, sur le `.h5` converti) | 73 s | 3,0 Gio | 1,7 Gio |
-| turboSETI GPU (CuPy) | 61 s | non remesuré | 1,8 Gio |
+| Cargo feature | Effect | Dependency |
+|---|---|---|
+| `gpu` | enables `--gpu` | `cudarc` |
+| `hdf5` | enables reading `.h5` / `.hdf5` | `rust-hdf5` |
 
-(Le « working set » inclut les pages du fichier mappé en mémoire, récupérables par le système ; la
-« mémoire privée » est la mémoire réellement allouée par le processus.)
-Une mesure antérieure à 12,3 Gio pour le CPU venait de la version qui chargeait toute la matrice.
-Compromis : des fenêtres plus petites réduisent la mémoire mais ajoutent un coût fixe par fenêtre et par
-bloc de dérive (fichier de 504 Mio à 2 pas de temps : 3,5 s avec une seule fenêtre, 6,7 s avec des fenêtres
-de 4 canaux grossiers, 12,7 s avec des fenêtres de 1 canal grossier).
+Always-on dependencies: `memmap2` and `rayon`.
 
-## GPU (optionnel)
+## Usage
 
 ```
+seti <file> [fscrunch=1] [snr=25] [max_drift_hz_s=1.0] [output.dat] [options]
+```
+
+### Positional arguments
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `file` | required | input file; `.h5`/`.hdf5` selects the HDF5 reader, anything else is read as SIGPROC |
+| `fscrunch` | `1` | number of adjacent channels summed before the search (`1` = full resolution) |
+| `snr` | `25` | detection threshold, in standard deviations of the noise |
+| `max_drift_hz_s` | `1.0` | maximum drift rate searched, in both directions, in Hz/s |
+| `output.dat` | see below | output path |
+
+Arguments are positional: to choose the output path you must also give the three arguments before it.
+
+The default output path is the input path with a trailing `.fil` removed, followed by `.dat`:
+`obs.fil` gives `obs.dat`, whereas `obs.h5` gives `obs.h5.dat`. **An existing file is overwritten.**
+
+### Options
+
+| Option | Meaning |
+|---|---|
+| `--gpu` | run the search on the GPU (device 0); requires the `gpu` feature |
+| `--compat-turboseti` | reproduce the choices of turboSETI 2.3.2 (see below) |
+| `--pol=N` | index of the polarisation to analyse (default `0`) |
+| `--tronquer` | ("truncate") if the number of time steps is not a power of two, analyse only the first `2^k` and print a warning, instead of failing |
+
+### Environment variables
+
+| Variable | Effect |
+|---|---|
+| `SETI_CANAUX_GROSSIERS=<n>` | CPU: number of coarse channels processed per window (default: about 1 GiB of data) |
+| `SETI_GPU_MORCEAU=<columns>` | GPU: force chunked mode with chunks of this many columns |
+| `SETI_PROFIL=1` | print timings of internal stages to standard error |
+
+### Syntax examples
+
+Linux/macOS-style paths are shown. In Windows PowerShell, replace `seti` with
+`.\target\release\seti.exe`.
+
+#### Basic runs
+
+```sh
+# all defaults: fscrunch 1, SNR >= 25, +/- 1 Hz/s, output voyager.dat
+seti voyager.fil
+
+# HDF5 input (hdf5 feature); the default output is voyager.h5.dat
+seti voyager.h5
+
+# build and run in one step, through cargo
+cargo run --release --features "gpu hdf5" -- voyager.fil
+```
+
+#### Positional arguments
+
+```sh
+#    file         fscrunch  snr  max_drift  output
+seti voyager.fil  1
+seti voyager.fil  1         10
+seti voyager.fil  1         10   4.0
+seti voyager.fil  1         10   4.0        results/voyager.dat
+```
+
+The output directory must already exist.
+
+#### Threshold, drift range and channel summing
+
+```sh
+# more sensitive (and more false positives)
+seti obs.fil 1 15 1.0 obs_snr15.dat
+
+# strong signals only
+seti obs.fil 1 100 1.0 obs_snr100.dat
+
+# wider drift range: +/- 4 Hz/s (more drift blocks, longer run)
+seti obs.fil 1 25 4.0 obs_drift4.dat
+
+# sum 4 adjacent channels before searching
+seti obs.fil 4 25 4.0 obs_f4.dat
+```
+
+#### Options
+
+Options start with `--` and can be placed anywhere on the command line.
+
+```sh
+# GPU
+seti obs.fil --gpu
+seti obs.h5 1 25 1.0 obs.dat --gpu
+
+# turboSETI-compatible SNR and drift grid, CPU then GPU
+seti obs.h5 1 25 1.0 compat_cpu.dat --compat-turboseti
+seti obs.h5 1 25 1.0 compat_gpu.dat --compat-turboseti --gpu
+
+# second polarisation of a multi-polarisation file
+seti obs.fil 1 25 1.0 obs_pol1.dat --pol=1
+
+# 20 time steps in the file: analyse the first 16
+seti obs.fil 1 25 1.0 obs.dat --tronquer
+```
+
+#### Environment variables
+
+```sh
+# bash: smaller CPU windows (less memory)
+SETI_CANAUX_GROSSIERS=4 seti obs.fil 1 25 1.0 obs.dat
+
+# bash: print stage timings
+SETI_PROFIL=1 seti obs.fil --gpu
+
+# bash: force GPU chunked mode
+SETI_GPU_MORCEAU=100000 seti obs.fil 1 25 1.0 obs.dat --gpu
+```
+
+```powershell
+# PowerShell: set, run, then remove
+$env:SETI_CANAUX_GROSSIERS = "4"
+.\target\release\seti.exe obs.fil 1 25 1.0 obs.dat
+Remove-Item Env:SETI_CANAUX_GROSSIERS
+```
+
+#### Timing a run
+
+```powershell
+# PowerShell
+Measure-Command {
+  .\target\release\seti.exe obs.h5 1 25 1.0 obs.dat --gpu | Out-Default
+} | Select-Object TotalSeconds
+```
+
+```sh
+# bash
+time seti obs.h5 1 25 1.0 obs.dat --gpu
+```
+
+#### Processing several files
+
+```sh
+# bash
+for f in data/*.fil; do seti "$f" 1 25 1.0 "${f%.fil}.dat" --gpu; done
+```
+
+```powershell
+# PowerShell
+Get-ChildItem data\*.fil | ForEach-Object {
+  .\target\release\seti.exe $_.FullName 1 25 1.0 ($_.FullName -replace '\.fil$', '.dat') --gpu
+}
+```
+
+### Example output
+
+On the Voyager 1 test file (1,048,576 channels x 16 time steps):
+
+```
+1048576 canaux x 16 pas de temps, fscrunch 1 -> 2.794 Hz/canal
+dérive max 1 Hz/s -> 7 bloc(s) par sens, pas de 0.0102 Hz/s
+analyse complète en 189.7519ms : 3 candidat(s) >= 25 sigma
+écrit : data\voyager.dat
+     687.2 sigma  -0.3776 Hz/s  8419.297028 MHz  (canal 747929)
+      87.3 sigma  -0.3980 Hz/s  8419.274374 MHz  (canal 756037)
+      85.6 sigma  -0.3980 Hz/s  8419.319368 MHz  (canal 739933)
+```
+
+The lines mean: channels x time steps and channel width; maximum drift, number of drift blocks per
+direction and drift-rate step; total search time and number of candidates; output file; then the five
+strongest candidates (fewer here). The three above are the Voyager 1 carrier and its two sidebands.
+
+## Input formats
+
+### SIGPROC filterbank (`.fil`)
+
+- Header between `HEADER_START` and `HEADER_END`, parsed following the
+  [blimpy](https://github.com/UCBerkeleySETI/blimpy) implementation.
+- Required keywords: `nbits`, `nchans`, `fch1`, `foff`, `tsamp`. An unknown keyword is an error.
+- Data layout: for each time sample, `nifs` spectra of `nchans` little-endian values.
+- The data size must be a whole number of time samples.
+
+### HDF5 (`.h5`, `.hdf5`)
+
+- Dataset `data` with shape (time, polarisation, channel).
+- Attributes on that dataset: `fch1`, `foff`, `tsamp`, `tstart`, `nbits`; `source_name` is optional.
+- Tested with the bitshuffle + LZ4 filter used by Breakthrough Listen.
+
+### Constraints common to both
+
+- `nbits` must be 8, 16 (read as unsigned integers) or 32 (float).
+- The number of time steps must be a power of two, at least 2 (or use `--tronquer`).
+- `nchans / fscrunch` must be larger than the number of time steps.
+- One polarisation is analysed per run.
+
+## Output format
+
+A tab-separated `.dat` file with a commented header, following turboSETI's `file_writers.py`.
+Candidates are sorted by decreasing SNR.
+
+| Column | Content in this tool |
+|---|---|
+| `Top_Hit_#` | rank, starting at 1 |
+| `Drift_Rate` | Hz/s |
+| `SNR` | see [How it works](#how-it-works); depends on the mode |
+| `Uncorrected_Frequency` | MHz, at the first time step |
+| `Corrected_Frequency` | same value as the previous column |
+| `Index` | channel index in the file |
+| `freq_start`, `freq_end` | MHz, frequency span of the summed channels (identical when `fscrunch=1`) |
+| `SEFD`, `SEFD_freq` | not computed: `0` |
+| `Coarse_Channel_Number` | not computed: `0` |
+| `Full_number_of_hits` | total number of candidates in the file |
+
+`RA` and `DEC` are not read from the input and are written as `N/A`.
+
+## How it works
+
+1. **Reading.** `.fil` files are memory-mapped and decoded value by value (the data offset is not
+   necessarily aligned). HDF5 files are read in groups of time rows; the library parallelises the
+   decompression.
+2. **Coarse channels.** Their width is deduced from the header, assuming coarse channels of
+   2.9296875 MHz (Green Bank Telescope / Breakthrough Listen):
+   `nchans / round(bandwidth / 2.9296875 MHz)`. It is used only if it divides `nchans` exactly and holds
+   at least 65,536 fine channels; otherwise the whole file is treated as one coarse channel.
+3. **DC spike.** The centre channel of each coarse channel is replaced by the median of its neighbours
+   (32 on each side).
+4. **Taylor tree.** For every integer drift and every start channel, samples are summed along the
+   corresponding line in `O(nt log nt n)` instead of `O(nt^2 n)`. A single tree covers up to one channel
+   per time step.
+5. **Drift blocks.** For larger drifts, row `t` is shifted by `b*t` channels before the tree, one block
+   per `nt-1` channels of total drift (as in turboSETI's `populate_tree`). The drift-rate step is
+   `channel_width / ((nt-1) * tsamp)`. In the default mode the number of blocks is rounded up, so the
+   range covered can be slightly wider than requested.
+6. **Negative drifts** are obtained by running the same computation on the reversed channel axis.
+7. **Tiling.** On the CPU the search is split into tiles of up to 2,048 channels that fit in cache; shift,
+   tree and thresholding are fused, and tiles are processed in parallel with `rayon`.
+8. **Noise and SNR (default mode).** Median and MAD (scaled by 1.4826), common to all drift rates,
+   estimated per coarse channel on about 32 regularly spaced tiles.
+   `SNR = (sum - median) / (1.4826 * MAD)`.
+9. **Pruning.** The best drift is kept for each channel. A detection is then discarded if another one
+   within twice the maximum drift (in channels) has a strictly higher SNR, as in turboSETI's
+   `tophitsearch`.
+
+The last `nt` channels of the search domain are ignored (edge effect).
+
+## GPU engine
+
+```sh
 cargo build --release --features gpu
-target/release/seti <fichier.fil> --gpu
+seti observation.fil 1 25 1.0 observation.dat --gpu
 ```
 
-Moteur CUDA (crate `cudarc`, noyaux compilés à l'exécution avec NVRTC et mis en cache dans le dossier
-temporaire ; testé avec CUDA Toolkit 13.3 et une RTX 4070 Ti). **Résultats identiques** au CPU (mêmes
-candidats, canaux, dérives et SNR) sur les 3 fichiers de test, et un test automatique
-(`gpu_identique_au_cpu`).
+CUDA kernels are compiled at run time with NVRTC and the resulting PTX is cached in the system temporary
+directory.
 
-Deux chemins :
-- **fusionné** (jusqu'à 64 pas de temps) : un seul noyau charge une tuile de colonnes en mémoire
-  partagée, y fait cisaillement + tous les étages de l'arbre, puis échantillonne le bruit (phase 1) ou
-  seuille (phase 2). Aucune matrice intermédiaire : seule la matrice d'entrée occupe la mémoire GPU.
-- **étagé** (plus de 64 pas de temps) : un noyau par étage en mémoire globale, 3 matrices en mémoire GPU.
-
-Mesures (analyse complète, initialisation GPU de 0,12 à 0,19 s comprise, 3 exécutions) :
-
-| Fichier | CPU | GPU |
+| Kernel path | When | Description |
 |---|---|---|
-| Voyager, 64 Mio (16 pas) | 0,20 s | 0,19 s |
-| Synthétique, 256 Mio (64 pas) | 1,15 s | 0,35 s |
-| Réel GBT, 504 Mio (66 M canaux, 2 pas) | 3,45 s | 1,45 s |
+| fused | up to 64 time steps | one kernel loads a tile of columns into shared memory and performs shift, all tree stages, then noise sampling or thresholding; only the input matrix occupies GPU memory |
+| staged | more than 64 time steps | one kernel per tree stage in global memory; three matrices are held on the GPU |
 
-Le temps GPU est maintenant dominé par l'initialisation (contexte CUDA) et par l'estimation du bruit
-côté CPU (~7 ms par passe sur le fichier de 504 Mio). Limite : au plus 8 Mi candidats par bloc.
-**Matrices plus grandes que la mémoire du GPU** : si la matrice (ou, au-delà de 64 pas, 3 matrices) ne
-tient pas, le GPU passe automatiquement en mode « par morceaux » : la matrice reste sur le CPU et on
-traite des morceaux de colonnes avec le recouvrement nécessaire (cisaillement + arbre) ; chaque morceau
-est envoyé deux fois par passe (bruit, puis seuillage). Résultats identiques au mode résident et au CPU
-(vérifié avec des morceaux forcés de 100 000 colonnes sur les 3 fichiers, et par un test automatique pour
-les deux chemins). Plus lent car limité par le bus PCIe : 14 s au lieu de 1,4 s sur le fichier de 504 Mio
-avec ces petits morceaux. Le mode automatique à grande échelle (matrice réellement > mémoire GPU) n'a pas
-pu être testé sur de vraies données de cette taille ; `SETI_GPU_MORCEAU=<colonnes>` force le mode.
+If the matrix (or three matrices on the staged path) does not fit in free GPU memory, the engine switches
+automatically to **chunked mode**: the file is processed in column chunks, with the overlap required by
+the shift and the tree, and each chunk is read from disk and sent to the GPU as needed.
 
-Les deux chemins ont un test automatique GPU = CPU (`gpu_identique_au_cpu` : 16 pas, fusionné ;
-`gpu_etage_identique_au_cpu` : 128 pas, étagé). Le chemin étagé n'a pas été chronométré sur de gros fichiers.
+At most 8 Mi (8,388,608) raw candidates per drift block are supported; beyond that the program stops with
+an error (threshold too low or massive interference).
 
-## Comparaison avec turboSETI
+Automated tests compare GPU and CPU results on the fused, staged and chunked paths. The automatic switch
+to chunked mode has not been exercised on real data larger than GPU memory, and the staged path has not
+been benchmarked on large files.
 
-Par défaut, le SNR est calculé avec la médiane et le MAD d'un échantillon de tuiles (plus robuste, plus
-sensible). Avec `--compat-turboseti`, le programme reproduit les choix de turboSETI 2.3.2 :
-bruit = médiane et écart-type (valeurs entre les percentiles 5 et 95) du spectre sommé sur le temps, par canal
-grossier ; dérive nulle exclue ; pic DC remplacé par la moyenne des deux canaux voisins ; élagage par canal
-grossier, une détection n'étant écartée que si un voisin de la fenêtre a un SNR strictement supérieur ; départage
-des égalités comme lui. Résultats (même `.h5`/`.fil`, `-M 1 -s 25`) : Voyager 3/3 et faux fichier 2/2
-candidats identiques (fréquence, dérive, SNR à 0,1 %) ; fichier GBT de 4 Gio : 31 candidats sur 32 identiques,
-le dernier ne diffère que d'un pas de dérive sur une égalité exacte de SNR au pic DC. Le mode par défaut utilise
-le même élagage (détection écartée si un voisin plus fort existe) : sur le fichier de 4 Gio il garde 45
-candidats, tous inclus dans les 64 de l'ancien élagage glouton.
+## Memory use and large files
 
-Le mode compatible utilise aussi le même nombre de blocs de dérive que turboSETI : `floor(dérive / (résolution ×
-pas de temps)) + 1` par sens, donc un peu moins que la dérive demandée (0,946 Hz/s pour `-M 1` sur HIP56445,
-contre 1,10 Hz/s avec l'arrondi vers le haut du mode normal). C'était la cause principale d'écarts de nombre
-de candidats avec turboSETI.
+On the CPU, a file with a coarse-channel structure is processed in windows of about 1 GiB (at least one
+coarse channel, plus the required overlap). Raw candidates are merged and pruned globally, so the results
+are **identical** to a single-pass run (covered by a test with signals crossing window boundaries).
+Without that structure the file is processed in one piece and memory use is proportional to its size.
 
-### Vraie étoile : HIP56445 (Breakthrough Listen, GBT, bande L, 14,2 Gio en HDF5)
+Measurements on a real 4 GiB GBT file (67 M channels x 16 time steps; Windows, 64 GB RAM, one run each):
 
-16 pas de temps × 318 230 528 canaux (308 canaux grossiers de 1 033 216 canaux), `-M 1 -s 25`, une exécution
-de chaque, temps du processus entier (démarrage de Python compris pour turboSETI) :
-
-| ms | Rust (mode compatible) | Python (turboSETI 2.3.2) | Différence |
+| Configuration | Time | Private memory (peak) | Working set (peak) |
 |---|---|---|---|
-| CPU | 69 179 | 1 291 500 | 1 222 321 |
-| GPU | 58 669 | 1 187 100 | 1 128 431 |
+| seti CPU, default windows | 7.4 s | 2.1 GiB | 6.1 GiB |
+| seti CPU, `SETI_CANAUX_GROSSIERS=4` | 7.7 s | 0.5 GiB | 4.5 GiB |
+| seti GPU | 3.2 s | 4.8 GiB (includes GPU memory) | 4.5 GiB |
+| seti CPU, `.h5` | 11.6 s | 1.2 GiB | 1.2 GiB |
+| seti GPU, `.h5` | 5.6 s | 4.6 GiB | 0.4 GiB |
+| turboSETI 2.3.2 CPU (64 coarse channels, converted `.h5`) | 73 s | 3.0 GiB | 1.7 GiB |
+| turboSETI GPU (CuPy) | 61 s | not re-measured | 1.8 GiB |
 
-En mode normal : CPU 57 011 ms, GPU 39 319 ms, 23 721 candidats (identiques CPU/GPU). En mode compatible :
-12 285 candidats (CPU = GPU) contre 12 281 pour turboSETI (CPU = GPU) ; **les 12 281 de turboSETI sont tous
-retrouvés** à l'identique (fréquence, dérive, SNR à 0,2 %), nous en avons 4 de plus (cause probable, non
-vérifiée : les bords des canaux grossiers). La grande majorité de ces candidats sont des interférences
-(raies fixes, bande L) : aucune interprétation astronomique n'est faite ici.
+The working set includes pages of the memory-mapped file, which the system can reclaim. Smaller windows
+save memory but add a fixed cost per window and per drift block: on a 504 MiB file with 2 time steps, the
+run took 3.5 s with one window, 6.7 s with windows of 4 coarse channels and 12.7 s with 1.
 
-## Écarts avec turboSETI et limites
+## Comparison with turboSETI
 
-- En mode par défaut, les valeurs de **SNR** ne sont pas comparables à celles de turboSETI (estimation du bruit
-  différente) ; elles le sont avec `--compat-turboseti`. Sous bruit seul, un seuil trop bas (≈ 15) donne des
-  faux positifs (queue de la loi du bruit) : rester vers 25 ou plus.
-- RA, DEC, SEFD et numéro de canal grossier ne sont pas lus : écrits `N/A` / 0 dans le `.dat`.
-- Nombre de pas de temps en puissance de 2 (ou `--tronquer`, qui ignore les pas en trop) ; une seule
-  polarisation à la fois ; les entiers 8/16 bits sont lus comme non signés. Les produits 8 bits du GBT ont
-  souvent des canaux très larges (ex. 366 kHz pour les fichiers FRB 121102) : ils ne conviennent pas à une
-  recherche de signaux étroits. Validation 8 bits : un extrait réel de 116 Mio (8192 pas × 14 848 canaux) donne les
-  mêmes candidats que les mêmes valeurs en float32, en `.fil` et en `.h5`.
-- HDF5 : validé sur 5 fichiers dont le `.h5` d'origine Breakthrough Listen de Voyager et celui de l'étoile
-  HIP56445 (14,2 Gio) ; résultats identiques au `.fil` sur les fichiers convertis ; chaque ligne temporelle est lue puis
-  décompressée, le fichier n'est pas utilisé « en place ». Non testé : autres filtres, fichiers
-  HDF5 corrompus, fichiers HDF5 à plusieurs polarisations.
-- Gros volumes : testé sur des vrais fichiers GBT de 504 Mio, 4 Gio et 14,2 Gio (HDF5, 20 Go une fois
-  décompressé) ; les fichiers réels testés ont 2 ou 16 pas de temps (aucun avec beaucoup de pas de temps ET
-  beaucoup de canaux).
-- La structure en canaux grossiers suppose des canaux de 2,9296875 MHz (convention GBT/Breakthrough Listen) ;
-  pour d'autres instruments le fichier est traité comme un seul canal grossier.
-- Les effets de bord (les `nt` derniers canaux) sont ignorés.
+With `--compat-turboseti` the program follows turboSETI 2.3.2:
+
+| Choice | Default mode | Compatible mode |
+|---|---|---|
+| Noise estimate | median / MAD of sampled tiles | median and standard deviation (values between the 5th and 95th percentiles) of the time-summed spectrum, per coarse channel |
+| Zero drift | searched | excluded |
+| DC spike | median of neighbours | mean of the two adjacent channels |
+| Drift blocks per direction | enough to cover the requested rate | `floor(max_drift / (channel_width * tsamp)) + 1`, slightly below the requested rate (0.946 Hz/s for 1 Hz/s on HIP56445) |
+| Pruning | over the whole band | within each coarse channel |
+| Ties | | broken as turboSETI does |
+
+**SNR values of the default mode are not comparable with turboSETI's.** Use the compatible mode to compare.
+
+Observed agreement (`-M 1 -s 25`):
+
+| File | Result |
+|---|---|
+| Voyager 1 | 3 of 3 candidates identical (frequency, drift, SNR within 0.1 %) |
+| Synthetic file | 2 of 2 identical |
+| Real 4 GiB GBT file | 31 of 32 identical; the last differs by one drift step on an exact SNR tie at a DC spike |
+| HIP56445, 14.2 GiB HDF5 | all 12,281 turboSETI candidates found (frequency, drift, SNR within 0.2 %); this tool reports 4 more (probable cause, unverified: coarse-channel edges) |
+
+## Performance
+
+All figures come from one Windows machine with an NVIDIA RTX 4070 Ti. They are not a general benchmark.
+
+### Small files (whole process, 3 runs), +/- 1 Hz/s
+
+| File | seti CPU | turboSETI 2.3.2 |
+|---|---|---|
+| Voyager 1, 64 MiB (16 x 1,048,576) | 0.24 s | 5.4 s (2.6 s of which is Python start-up) |
+| Synthetic, 256 MiB (64 x 1,048,576) | 1.3 s | 11.7 s (same) |
+
+### CPU and GPU (full analysis, including 0.12 to 0.19 s of GPU initialisation, 3 runs)
+
+| File | CPU | GPU |
+|---|---|---|
+| Voyager 1, 64 MiB (16 time steps) | 0.20 s | 0.19 s |
+| Synthetic, 256 MiB (64 time steps) | 1.15 s | 0.35 s |
+| Real GBT, 504 MiB (66 M channels, 2 time steps) | 3.45 s | 1.45 s |
+
+On the 504 MiB file turboSETI could not be compared: blimpy rejects the file.
+
+### HIP56445 (Breakthrough Listen, GBT, L band)
+
+14.2 GiB HDF5 file, 318,230,528 channels x 16 time steps (308 coarse channels of 1,033,216 channels),
+`-M 1 -s 25`, one run each, whole-process time (Python start-up included for turboSETI):
+
+| Engine | seti, compatible mode | turboSETI 2.3.2 | Ratio |
+|---|---|---|---|
+| CPU | 69.2 s | 1,291.5 s | 18.7x |
+| GPU | 58.7 s | 1,187.1 s | 20.2x |
+
+In default mode seti took 57.0 s on the CPU and 39.3 s on the GPU and found 23,721 candidates (identical
+on both). A later GPU run in default mode took 44.6 s, with the same number of candidates.
+
+Most candidates on this file are radio-frequency interference. No astronomical interpretation is made
+here.
+
+## Limitations
+
+- Prototype, validated on few real files. The real files tested have 2 or 16 time steps for the large
+  ones; no file with both many time steps and many channels has been tested.
+- RA, DEC, SEFD and the coarse-channel number are not provided in the output.
+- The number of time steps must be a power of two (`--tronquer` ignores the extra ones).
+- One polarisation per run; 8-bit and 16-bit integers are assumed unsigned.
+- The coarse-channel detection assumes the GBT / Breakthrough Listen channelisation. For other
+  instruments the file is treated as a single coarse channel.
+- Many 8-bit GBT products have very wide channels (for example 366 kHz) and are not suited to a
+  narrowband search.
+- In default mode, a threshold that is too low (around 15) already produces false positives from the tail
+  of the noise distribution; stay near 25 or above.
+- HDF5 reading has not been tested with other filters, corrupted files or multi-polarisation files.
+- Only the first CUDA device is used.
 
 ## Tests
 
-```
-cargo test --release
+```sh
+cargo test --release                          # 33 tests
+cargo test --release --features "gpu hdf5"    # 36 tests (requires a CUDA GPU)
 ```
 
-- Unitaires : parseur d'en-tête, arbre de Taylor comparé à la somme directe pour toutes les dérives
-  et tous les canaux, équivalence recherche par tuiles / recherche globale, format `.dat`.
-- Intégration (`tests/integration.rs`) : fichiers `.fil` fabriqués avec signaux injectés (dérives
-  opposées, dérive > 1 canal/pas, bruit seul sans faux positif, signaux proches fusionnés, fichiers
-  invalides refusés, 8 et 16 bits, polarisations, troncature du nombre de pas de temps, GPU = CPU pour
-  les chemins fusionné, étagé et par morceaux, fenêtres CPU = un seul bloc), élagage par domination, largeur
-  d'un canal grossier d'après les en-têtes réels, et, si les fichiers sont présents dans `data/` (non versionnés),
-  Voyager (identique à turboSETI, SNR compris), l'extrait réel 8 bits et le `.h5` d'origine.
-  Avec `--features "gpu hdf5"` : 36 tests ; sans option : 33.
+- **Unit tests:** header parser, Taylor tree against direct summation for all drifts and channels, tiled
+  against global search, turboSETI noise statistics, pruning, coarse-channel width from real headers,
+  `.dat` format.
+- **Integration tests** (`tests/integration.rs`): generated `.fil` files with injected signals (opposite
+  drifts, more than one channel per step, noise only, close signals, invalid files, 8/16-bit data,
+  polarisations, time truncation), GPU against CPU, windowed against single-pass processing.
+- Some tests use real files expected in `data/` (not versioned). They are skipped, and reported as
+  passed, when those files are absent.
+
+## Project layout
+
+| Path | Content |
+|---|---|
+| `src/bin/seti.rs` | command-line interface |
+| `src/header.rs` | SIGPROC header parser |
+| `src/filterbank.rs` | `.fil` and `.h5` readers |
+| `src/dedoppler.rs` | Taylor tree, tiling, noise statistics |
+| `src/search.rs` | search orchestration, windows, pruning |
+| `src/gpu.rs` | CUDA engine and kernels |
+| `src/dat.rs` | `.dat` writer |
+| `tests/integration.rs` | integration tests |
+
+## License
+
+No license has been chosen yet. In the absence of a license, default copyright rules apply.
