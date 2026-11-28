@@ -474,4 +474,9 @@ cargo test --release --features "gpu hdf5"    # 36 tests (requires a CUDA GPU)
 
 ## License
 
-No license has been chosen yet. In the absence of a license, default copyright rules apply.
+Released under the [MIT License](LICENSE), Copyright (c) 2026 MaxIKweeger. You may use, modify and
+redistribute this software, provided that the copyright notice and the license text are kept in all copies
+or substantial portions of it.
+
+If you use turboSETI-rs in your work, a mention of the project and a link to
+https://github.com/MaxIKweeger/turboSETI-rs are appreciated (a request, not a condition of the license).
