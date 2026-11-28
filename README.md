@@ -1,4 +1,4 @@
-# turboSETI (Rust): narrowband Doppler-drift search
+# turboSETI-rs: narrowband Doppler-drift search
 
 A command-line tool written in Rust that reads radio-telescope **filterbank** data (SIGPROC `.fil`, or
 Breakthrough Listen style HDF5 `.h5`) and searches for **narrowband signals whose frequency drifts
@@ -56,8 +56,8 @@ Developed and tested on Windows 11. Other operating systems have not been tested
 ## Build
 
 ```sh
-git clone https://github.com/MaxIKweeger/turboSETI.git
-cd turboSETI
+git clone https://github.com/MaxIKweeger/turboSETI-rs.git
+cd turboSETI-rs
 
 cargo build --release                          # CPU, .fil only
 cargo build --release --features hdf5          # CPU, .fil and .h5
