@@ -162,22 +162,81 @@ pub fn search(fb: &Filterbank, p: &Params) -> Result<Vec<Candidat>, String> {
             if std::env::var_os("SETI_PROFIL").is_some() {
                 eprintln!("  [profil] initialisation GPU (contexte, NVRTC, transfert matrice) : {:?}", t_init.elapsed());
             }
-            // Mode par morceaux (matrice plus grande que la mémoire du GPU) : on parcourt les morceaux en boucle
-            // extérieure (alignés sur des canaux grossiers) et les blocs de dérive à l'intérieur, pour ne lire et
-            // envoyer chaque morceau qu'une fois par sens au lieu d'une fois par bloc.
             let valid_n = n_total.saturating_sub(nt);
             let aligne = segment != usize::MAX && gpu.morceau() >= segment;
-            let plages: Vec<Option<(usize, usize)>> = if gpu.est_resident() || !aligne {
-                vec![None]
-            } else {
+            if !gpu.est_resident() && aligne {
+                // Mode par morceaux (matrice plus grande que la mémoire du GPU). Les morceaux de colonnes du fichier
+                // sont alignés sur des canaux grossiers ; chacun est lu et envoyé UNE fois, puis traité dans les deux
+                // sens (colonnes q0..q1 : sorties q0..q1 dans un sens, n-q1..n-q0 dans l'axe inversé). Pendant ce
+                // temps, un fil séparé lit le morceau suivant.
                 let pas = gpu.morceau() / segment * segment;
-                (0..valid_n).step_by(pas).map(|c0| Some((c0, (c0 + pas).min(valid_n)))).collect()
-            };
-            for inverse in sens_ordre {
-                let ext = bruit_domaine(inverse);
-                for plage in &plages {
+                let morceaux: Vec<(usize, usize, usize, usize)> = (0..n_total)
+                    .step_by(pas)
+                    .map(|q0| {
+                        let q1 = (q0 + pas).min(n_total);
+                        let (lo, hi) = gpu.plage_physique(q0, q1);
+                        (q0, q1, lo, hi)
+                    })
+                    .collect();
+                let bruits: Vec<_> = sens_ordre.iter().map(|&inverse| bruit_domaine(inverse)).collect();
+                let lit = |lo: usize, hi: usize| {
+                    let t = std::time::Instant::now();
+                    let w = Matrix::load_range(fb, p.fscrunch, dc_mode, lo, hi - lo, false);
+                    if std::env::var_os("SETI_PROFIL").is_some() {
+                        eprintln!("  [gpu] morceau, colonnes {lo}..{hi} : lecture {:?}", t.elapsed());
+                    }
+                    w
+                };
+                // candidats de chaque sens, rangés ensuite dans l'ordre de `sens_ordre` (départage des égalités)
+                let mut par_sens: [Vec<Candidat>; 2] = [Vec::new(), Vec::new()];
+                let mut traite = |&(q0, q1, lo, _): &(usize, usize, usize, usize), w: Matrix| -> Result<(), String> {
+                    gpu.installe(lo, &w)?;
+                    drop(w);
+                    for (k, &inverse) in sens_ordre.iter().enumerate() {
+                        let (r0, r1) = if inverse { (n_total - q1, (n_total - q0).min(valid_n)) } else { (q0, q1.min(valid_n)) };
+                        if r0 >= r1 {
+                            continue;
+                        }
+                        for b in 0..blocs {
+                            for hit in gpu.search_block(b, inverse, p.snr_min, fenetre, tuile, segment, bruits[k].as_deref(), compat, Some((r0, r1)))? {
+                                par_sens[k].push(convertit(&hit, b, inverse));
+                            }
+                        }
+                    }
+                    Ok(())
+                };
+                // SETI_GPU_PRECHARGE=0 : pas de lecture anticipée (un seul morceau à la fois en mémoire du CPU)
+                if std::env::var("SETI_GPU_PRECHARGE").is_ok_and(|v| v == "0") {
+                    for m in &morceaux {
+                        traite(m, lit(m.2, m.3))?;
+                    }
+                } else {
+                    std::thread::scope(|portee| -> Result<(), String> {
+                        // canal sans tampon : au plus un morceau lu d'avance
+                        let (envoi, reception) = std::sync::mpsc::sync_channel(0);
+                        let (morceaux_lus, lit) = (&morceaux, &lit);
+                        portee.spawn(move || {
+                            for m in morceaux_lus {
+                                if envoi.send(lit(m.2, m.3)).is_err() {
+                                    break; // le traitement s'est arrêté sur une erreur
+                                }
+                            }
+                        });
+                        // `reception` est détruit à la sortie, même sur erreur : le fil de lecture s'arrête alors
+                        for (m, w) in morceaux.iter().zip(reception) {
+                            traite(m, w)?;
+                        }
+                        Ok(())
+                    })?;
+                }
+                for v in par_sens {
+                    cands.extend(v);
+                }
+            } else {
+                for inverse in sens_ordre {
+                    let ext = bruit_domaine(inverse);
                     for b in 0..blocs {
-                        for hit in gpu.search_block(b, inverse, p.snr_min, fenetre, tuile, segment, ext.as_deref(), compat, *plage)? {
+                        for hit in gpu.search_block(b, inverse, p.snr_min, fenetre, tuile, segment, ext.as_deref(), compat, None)? {
                             cands.push(convertit(&hit, b, inverse));
                         }
                     }

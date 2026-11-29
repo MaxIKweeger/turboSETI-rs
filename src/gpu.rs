@@ -13,8 +13,10 @@
 //!
 //! * **résident** : la matrice entière tient en mémoire GPU, elle y est envoyée une fois ;
 //! * **par morceaux** : sinon, la matrice reste sur le CPU et on traite des morceaux de colonnes
-//!   (avec le recouvrement nécessaire au cisaillement et à l'arbre) ; chaque morceau est envoyé deux
-//!   fois par passe (phase 1 : bruit, phase 2 : seuillage). Résultats identiques dans les deux modes.
+//!   (avec le recouvrement nécessaire au cisaillement et à l'arbre). Si les morceaux peuvent être
+//!   alignés sur des canaux grossiers, chacun est lu et envoyé une seule fois, sert aux deux sens et
+//!   à tous les blocs de dérive, et le suivant est lu d'avance pendant le calcul (voir `search`).
+//!   Résultats identiques dans les deux modes.
 //!   La variable d'environnement `SETI_GPU_MORCEAU=<colonnes>` force ce mode (tests).
 //!
 //! Le bruit est estimé sur le CPU à partir d'un échantillon régulier calculé par le GPU (mêmes
@@ -192,8 +194,8 @@ pub struct Gpu<'a> {
     resident: bool,
     /// Nombre de blocs de dérive par sens (dimensionne le recouvrement d'un morceau).
     blocs: usize,
-    /// Morceau actuellement sur le GPU : (c0, c1, inverse).
-    cache: Option<(usize, usize, bool)>,
+    /// Colonnes du fichier (regroupées) actuellement sur le GPU en mode par morceaux : lo .. hi.
+    fenetre: Option<(usize, usize)>,
     /// Largeur d'un morceau de colonnes de sortie (multiple de TUILE) ; sans objet en mode résident.
     morceau: usize,
     /// Tampons de l'arbre étagé (absents sur le chemin fusionné).
@@ -263,7 +265,8 @@ impl<'a> Gpu<'a> {
             // 80 % de la mémoire libre moins la réserve : le contexte CUDA et d'autres tampons en consomment aussi
             let budget = (libre / 5 * 4).saturating_sub(reserve);
             let cols = budget / (nmat * nt * 4);
-            let auto = (cols.saturating_sub(ext_max + nt) / TUILE) * TUILE;
+            // recouvrement des deux côtés : un même morceau sert aux deux sens (voir `plage_physique`)
+            let auto = (cols.saturating_sub(2 * ext_max + nt) / TUILE) * TUILE;
             let voulu = force.map(|c| c.div_ceil(TUILE).max(1) * TUILE).unwrap_or(auto);
             if voulu < TUILE {
                 return Err(format!(
@@ -320,7 +323,7 @@ impl<'a> Gpu<'a> {
             m,
             resident,
             blocs,
-            cache: None,
+            fenetre: None,
             morceau,
             a,
             b,
@@ -343,32 +346,58 @@ impl<'a> Gpu<'a> {
         self.morceau
     }
 
+    /// Colonnes du fichier à envoyer pour traiter DANS LES DEUX SENS le morceau `q0 .. q1` : les dérives d'un
+    /// sens débordent après le morceau, celles de l'autre avant.
+    pub fn plage_physique(&self, q0: usize, q1: usize) -> (usize, usize) {
+        let ext = self.nt + self.blocs.saturating_sub(1) * (self.nt - 1);
+        (q0.saturating_sub(ext), (q1 + ext).min(self.n))
+    }
+
+    /// Envoie sur le GPU les colonnes `lo .. lo + w.n` du fichier (mode par morceaux).
+    pub fn installe(&mut self, lo: usize, w: &Matrix) -> Result<(), String> {
+        let t = std::time::Instant::now();
+        // Une seule zone, à la taille du plus grand morceau, allouée au premier envoi puis réutilisée : réallouer
+        // à chaque morceau (de tailles différentes) peut épuiser la mémoire du GPU.
+        self.fenetre = None;
+        let ext = self.nt + self.blocs.saturating_sub(1) * (self.nt - 1);
+        let capacite = (self.nt * (self.morceau + 2 * ext).min(self.n)).max(w.data.len());
+        if self.m.len() < capacite {
+            self.m = self.stream.alloc_zeros::<f32>(1).map_err(e)?; // libère l'ancienne zone
+            // SAFETY : chaque envoi écrit toutes les valeurs que les noyaux liront
+            self.m = unsafe { self.stream.alloc::<f32>(capacite) }.map_err(e)?;
+            self.stream.synchronize().map_err(e)?;
+        }
+        let mut dst = self.m.slice_mut(0..w.data.len());
+        self.stream.memcpy_htod(&w.data, &mut dst).map_err(e)?;
+        self.stream.synchronize().map_err(e)?;
+        self.fenetre = Some((lo, lo + w.n));
+        if std::env::var_os("SETI_PROFIL").is_some() {
+            eprintln!("  [gpu] morceau, colonnes {lo}..{} : envoi au GPU {:?}", lo + w.n, t.elapsed());
+        }
+        Ok(())
+    }
+
     /// Prépare l'entrée pour les colonnes de sortie `c0..c1` (bloc `b`, sens `inverse`) :
-    /// renvoie (stride, lo, src_hi). En mode par morceaux, envoie le morceau sur le GPU.
+    /// renvoie (stride, lo, src_hi). En mode par morceaux, lit et envoie le morceau s'il n'est pas déjà là.
     fn charge(&mut self, c0: usize, c1: usize, b: usize, inverse: bool) -> Result<(u64, u64, u64), String> {
         let (nt, n) = (self.nt, self.n);
         if self.resident {
             return Ok((n as u64, 0, n as u64));
         }
-        // Le morceau envoyé couvre le plus grand bloc de dérive : il sert à tous les blocs `b` tant que (c0, c1, sens)
-        // ne change pas, ce qui évite de relire le fichier pour chaque bloc.
+        // Le morceau envoyé couvre le plus grand bloc de dérive : il sert à tous les blocs `b`.
         let src_hi_b = (c1 + nt + b * (nt - 1)).min(n); // colonnes sources utiles pour ce bloc : c0 .. src_hi_b
         let src_hi_max = (c1 + nt + self.blocs.saturating_sub(1) * (nt - 1)).min(n);
         let (lo, hi) = if inverse { (n - src_hi_max, n - c0) } else { (c0, src_hi_max) };
-        let w = hi - lo;
-        if self.cache != Some((c0, c1, inverse)) {
+        if !self.fenetre.is_some_and(|(a, z)| a <= lo && hi <= z) {
             let t_l = std::time::Instant::now();
-            let fenetre = Matrix::load_range(self.fb, self.fscrunch, self.dc, lo, w, false);
-            let t_lu = t_l.elapsed();
-            // libérer l'ancien morceau AVANT d'allouer le nouveau (sinon les deux coexistent : mémoire GPU doublée)
-            self.m = self.stream.alloc_zeros::<f32>(1).map_err(e)?;
-            self.m = self.stream.clone_htod(&fenetre.data).map_err(e)?;
+            let w = Matrix::load_range(self.fb, self.fscrunch, self.dc, lo, hi - lo, false);
             if std::env::var_os("SETI_PROFIL").is_some() {
-                eprintln!("  [gpu] morceau {c0}..{c1} (sens inversé : {inverse}) : lecture {t_lu:?}, envoi au GPU {:?} en tout {:?}", t_l.elapsed() - t_lu, t_l.elapsed());
+                eprintln!("  [gpu] morceau {c0}..{c1} (sens inversé : {inverse}) : lecture {:?}", t_l.elapsed());
             }
-            self.cache = Some((c0, c1, inverse));
+            self.installe(lo, &w)?;
         }
-        Ok((w as u64, lo as u64, src_hi_b as u64))
+        let (a, z) = self.fenetre.expect("morceau installé");
+        Ok(((z - a) as u64, a as u64, src_hi_b as u64))
     }
 
     /// Chemin étagé : calcule l'arbre complet des colonnes de sortie `c0..c0+nloc` dans `self.a`.
